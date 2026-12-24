@@ -1,0 +1,146 @@
+# DataBench
+
+[![CI](https://github.com/EsfarM/databench/actions/workflows/ci.yml/badge.svg)](https://github.com/EsfarM/databench/actions/workflows/ci.yml)
+[![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org/)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)](https://www.postgresql.org/)
+[![Docker](https://img.shields.io/badge/Docker-Multi--Stage-2496ED?logo=docker&logoColor=white)](https://www.docker.com/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](./LICENSE)
+
+> **Live Demo:** `[Deployment URL pending Cloud Run release]` (Google Cloud Run + Neon PostgreSQL)
+
+**DataBench** is a public, cloud-ready **Modular Data Engineering Workbench** built with React, TypeScript, Express, and PostgreSQL. It pairs a clean plugin-style platform shell and shared ~236,000-row synthetic warehouse (`warehouse` schema) with **Module 1 (Live): SQL Performance Lab**, an interactive A/B PostgreSQL query benchmarker, execution plan diff visualizer, and curated index tuning playground.
+
+---
+
+## Screenshots
+
+### SQL Performance Lab: Side-by-Side A/B Benchmarking & Index Playground
+![SQL Performance Lab Benchmark](docs/sql-lab-benchmark.png)
+
+### Interactive Execution Plan Tree Diff & Bottleneck Insights
+![Execution Plan Diff Visualizer](docs/plan-diff.png)
+
+### Warehouse Explorer: Schema Catalog, Sizes & Live Previews
+![Warehouse Explorer](docs/warehouse-explorer.png)
+
+---
+
+## Key Features (v1)
+
+### Module 1: SQL Performance Lab (`/sql-lab`)
+- **Side-by-Side A/B Query Benchmarker:** Dual CodeMirror 6 editors with PostgreSQL syntax highlighting, single-query toggle, configurable iterations (`1x`, `3x`, `5x` for cold vs. warm cache effects), median/min/max timing, planning time, and buffer hit/read ratios.
+- **Deterministic Result Equivalence Verification:** Compares row counts and canonical sorted-row SHA-256 fingerprints between Query A and Query B (`Output Matches` vs. `Output Differs`) so optimizations cannot cheat by altering query results.
+- **Interactive Execution Plan Diff Visualizer:** Parses real PostgreSQL `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` output into expandable plan trees showing exclusive vs. inclusive times, percentage runtime bars, buffer hits/reads, heap fetches, and **Row Estimation Accuracy badges** flagging >10x planner mismatches.
+- **Automated Bottleneck Insights:** Surfaces plain-English observations for high-waste sequential scans, external disk sorts, repeated nested loops, and zero-heap-fetch index-only scans.
+- **Curated Index Playground & Per-Session Planner Switches:** Toggle 8 allowlisted candidate indexes (B-Tree, composite, partial `WHERE status = 'pending'`, covering `INCLUDE (...)`, and expression `LOWER(email)`) with live build time, disk size (`pg_relation_size`), `ANALYZE`, and one-click PK-only reset. Independently toggle `enable_seqscan`, `enable_indexscan`, `enable_bitmapscan`, `enable_hashjoin`, `enable_mergejoin`, and `enable_nestloop` per run via `SET LOCAL`.
+- **6 Built-In Optimization Challenges:** Non-Sargable Date Filter, Correlated Subquery vs. Window Function, Deep OFFSET vs. Keyset Pagination, Covering Index-Only Scan, Partial Index for Hot Queue, and Join & Aggregation Bottleneck.
+- **Saved Runs & Shareable Permalinks:** Persist benchmark snapshots in `workbench.benchmark_runs` with shareable `/sql-lab/run/:id` permalinks and a Recent Benchmarks history drawer.
+
+### Warehouse Explorer (`/warehouse`)
+- Inspect all 5 shared `warehouse.*` tables (`customers`, `products`, `orders`, `order_items`, `shipments`) with exact row counts, table vs. index disk footprints, column schemas, active index definitions, and live 20-row previews.
+
+---
+
+## Modular Platform Architecture
+
+DataBench separates core platform infrastructure from isolated feature modules so future engineering labs plug in without rewriting the shell or database layer:
+
+```text
+server/src/
+  core/                  # Pool, migrations, deterministic warehouse seed, rate limits, error handler
+  modules/
+    sql-lab/             # Module 1: validator, plan analyzer, benchmark service, index manager, challenges
+    warehouse/           # Shared warehouse catalog introspection and previews
+    <future-module>/     # Module 2 (etl-lab), Module 3 (quality) mount in server/src/app.ts
+
+client/src/
+  core/                  # AppShell, collapsible ModuleRail, TopBar, ThemeToggle, moduleRegistry.ts
+  modules/
+    sql-lab/             # Isolated SQL Performance Lab UI
+    warehouse/           # Warehouse Explorer UI
+    roadmap/             # Planned module architecture previews (ETL Lab, Data Quality Monitor)
+```
+
+### Shared Synthetic Warehouse (`warehouse` schema)
+DataBench deterministically seeds ~236,000 rows on first startup using fast set-based PostgreSQL `generate_series` queries, starts with primary keys only so baseline bottlenecks are genuine, and runs `VACUUM ANALYZE` immediately so planner estimates and visibility maps are accurate:
+
+| Table | Rows | Purpose |
+| :--- | ---: | :--- |
+| `warehouse.customers` | 10,000 | Regional and segment skewed accounts with mixed-case emails |
+| `warehouse.products` | 1,000 | Catalog SKUs across 8 categories and 12 synthetic brands |
+| `warehouse.orders` | 60,000 | Historical orders (2020-2025) with ~2.5% pending hot queue and realistic unshipped NULLs |
+| `warehouse.order_items` | 120,000 | Line items linking orders and products with quantities, prices, and discounts |
+| `warehouse.shipments` | 45,000 | Carrier fulfillment records with realistic transit and delivery NULL ratios |
+
+Workbench metadata (such as saved benchmark runs) lives separately in the `workbench` schema.
+
+---
+
+## Security Model (Public SQL Sandbox)
+
+DataBench is engineered to safely execute user-submitted PostgreSQL queries on a public deployment:
+
+1. **Strict Lexical SQL Validator (`sqlValidator.ts`):**
+   - Tokenizes comments (`--` and nested `/* ... */`), string literals, and quoted identifiers before validation so comment-obfuscated DML is rejected.
+   - Permits only a single `SELECT` or `WITH ... SELECT` statement. Rejects stacked `;` statements, dollar-quoted strings (`$$`), DDL/DML keywords (`DROP`, `DELETE`, `UPDATE`, `INSERT`, `CREATE`, `ALTER`, `TRUNCATE`, `COPY`, `SET`, `SELECT INTO`, `FOR UPDATE`), and data-modifying CTEs.
+   - Blocks dangerous administrative and DoS functions (`pg_sleep`, `pg_read_file`, `pg_terminate_backend`, `dblink`, `set_config`, `lo_import`) and sensitive system catalogs (`pg_shadow`, `pg_authid`, `pg_stat_activity`).
+2. **Database-Enforced Read-Only Isolation:**
+   - Every benchmark query and preview executes inside `BEGIN TRANSACTION READ ONLY` with `SET LOCAL statement_timeout = '4000ms'` and `SET LOCAL lock_timeout = '1000ms'`.
+   - Result equivalence sampling caps fetched rows safely (`LIMIT 5001`).
+3. **Strict Index Allowlist:**
+   - Index toggles accept only curated IDs from a server-side allowlist map (never raw DDL), serialized via an in-process queue and PostgreSQL advisory locks.
+4. **Rate Limiting:**
+   - Benchmark and index-toggle routes are protected with `express-rate-limit` to safeguard free-tier cloud compute.
+
+---
+
+## Quickstart
+
+### Option 1: Docker Compose (Recommended)
+Run PostgreSQL 16 and the compiled DataBench container with a single command:
+
+```bash
+docker compose up --build
+```
+
+Open [http://localhost:8080](http://localhost:8080). Initial schema migration and deterministic seeding of ~236,000 rows completes automatically in a few seconds.
+
+### Option 2: Local Development
+Prerequisites: Node.js 22+, PostgreSQL 16 (or Neon `DATABASE_URL`).
+
+```bash
+cp .env.example .env
+# Edit .env with your DATABASE_URL
+
+# Install dependencies
+cd server && npm install
+cd ../client && npm install
+
+# Start backend API (port 8080) and Vite dev server (port 5173) in separate terminals
+cd server && npm run dev
+cd client && npm run dev
+```
+
+### Running Tests, Typecheck & Lint
+
+```bash
+# Backend (uses DATABASE_URL if set, or embedded PostgreSQL 16 automatically)
+cd server && npm run typecheck && npm run lint && npm test
+
+# Frontend
+cd client && npm run typecheck && npm run lint && npm test && npm run build
+```
+
+---
+
+## Cloud Deployment (Google Cloud Run + Neon)
+
+DataBench compiles both frontend and backend into a single multi-stage `Dockerfile` listening on `$PORT` (default `8080`), with automatic SSL handling for Neon (`sslmode=require`).
+
+See [deploy/GCP_DEPLOYMENT.md](deploy/GCP_DEPLOYMENT.md) and [deploy/gcp-deploy.sh](deploy/gcp-deploy.sh) for step-by-step Cloud Run deployment in `us-east1` (`--min-instances=0 --max-instances=3 --memory=512Mi`).
+
+---
+
+## License
+
+MIT License. See [LICENSE](LICENSE).

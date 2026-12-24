@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  server-checks:
+    name: Server Typecheck, Lint & Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: databench
+          POSTGRES_PASSWORD: databench
+          POSTGRES_DB: databench
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install server dependencies
+        working-directory: server
+        run: npm install
+      - name: Typecheck server
+        working-directory: server
+        run: npm run typecheck
+      - name: Lint server
+        working-directory: server
+        run: npm run lint
+      - name: Build server
+        working-directory: server
+        run: npm run build
+      - name: Run server tests against PostgreSQL 16
+        working-directory: server
+        env:
+          NODE_ENV: test
+          DATABASE_URL: postgresql://databench:databench@localhost:5432/databench
+        run: npm test
+
+  client-checks:
+    name: Client Typecheck, Lint, Tests & Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install client dependencies
+        working-directory: client
+        run: npm install
+      - name: Typecheck client
+        working-directory: client
+        run: npm run typecheck
+      - name: Lint client
+        working-directory: client
+        run: npm run lint
+      - name: Run client tests
+        working-directory: client
+        run: npm test
+      - name: Build client
+        working-directory: client
+        run: npm run build
+
+  docker-build:
+    name: Docker Production Image Check
+    runs-on: ubuntu-latest
+    needs: [server-checks, client-checks]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build multi-stage Docker image
+        run: docker build -t databench:ci .

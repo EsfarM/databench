@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: databench-postgres
+    environment:
+      POSTGRES_USER: databench
+      POSTGRES_PASSWORD: databench
+      POSTGRES_DB: databench
+    ports:
+      - "5432:5432"
+    volumes:
+      - databench_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U databench -d databench"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: databench-app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: 8080
+      DATABASE_URL: postgresql://databench:databench@postgres:5432/databench
+    ports:
+      - "8080:8080"
+
+volumes:
+  databench_pgdata:
