@@ -20,6 +20,9 @@
 ### Interactive Execution Plan Tree Diff & Bottleneck Insights
 ![Execution Plan Diff Visualizer](docs/plan-diff.png)
 
+### Zero-Trust Plan Diff: 100% Local EXPLAIN JSON Comparison & PR Export
+![Zero-Trust Plan Diff Tool](docs/plan-diff-tool.png)
+
 ### Warehouse Explorer: Schema Catalog, Sizes & Live Previews
 ![Warehouse Explorer](docs/warehouse-explorer.png)
 
@@ -35,6 +38,13 @@
 - **Curated Index Playground & Per-Session Planner Switches:** Toggle 8 allowlisted candidate indexes (B-Tree, composite, partial `WHERE status = 'pending'`, covering `INCLUDE (...)`, and expression `LOWER(email)`) with live build time, disk size (`pg_relation_size`), `ANALYZE`, and one-click PK-only reset. Independently toggle `enable_seqscan`, `enable_indexscan`, `enable_bitmapscan`, `enable_hashjoin`, `enable_mergejoin`, and `enable_nestloop` per run via `SET LOCAL`.
 - **6 Built-In Optimization Challenges:** Non-Sargable Date Filter, Correlated Subquery vs. Window Function, Deep OFFSET vs. Keyset Pagination, Covering Index-Only Scan, Partial Index for Hot Queue, and Join & Aggregation Bottleneck.
 - **Saved Runs & Shareable Permalinks:** Persist benchmark snapshots in `workbench.benchmark_runs` with shareable `/sql-lab/run/:id` permalinks and a Recent Benchmarks history drawer.
+- **One-Click PR Markdown Export:** Copy a GitHub-ready comparison table (Execution Time, Planning Time, Shared Buffers Read/Hit, Primary Scan/Join Change) and bottleneck summary directly from live benchmark results.
+
+### Module 2: Zero-Trust Plan Diff (`/plan-diff`)
+- **100% Client-Side Execution (Zero-Trust):** Runs the exact same pure TypeScript `planAnalyzer.ts` engine locally in the browser. Pasted `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` plans never leave your device and trigger zero network requests.
+- **Resilient Auto-Cleaning Input Parser:** Accepts standard PostgreSQL JSON arrays, single JSON objects, raw `psql` terminal copy-paste (automatically strips `QUERY PLAN` headers, divider lines, `+` line continuations, and `(1 row)` footers), and DBeaver/DataGrip/pgAdmin quoted CSV strings. Detects plain-text `EXPLAIN` output with a 1-click `Copy EXPLAIN Command` helper.
+- **Side-by-Side Diff & Built-In Samples:** Compare Baseline vs. Optimized plans or inspect a single plan with custom labels, Execution/Planning/Buffer deltas, Scan & Spill transition badges (e.g. disk sort eliminated, `Seq Scan -> Index Only Scan`, `Nested Loop -> Hash Join`), and 2 built-in sample pairs.
+- **GitHub-Ready PR Markdown Exporter:** Preview and copy a formatted Markdown diff table, resolved/remaining bottleneck findings, and optional collapsed `<details>` SQL snippets.
 
 ### Warehouse Explorer (`/warehouse`)
 - Inspect all 5 shared `warehouse.*` tables (`customers`, `products`, `orders`, `order_items`, `shipments`) with exact row counts, table vs. index disk footprints, column schemas, active index definitions, and live 20-row previews.
@@ -57,6 +67,7 @@ client/src/
   core/                  # AppShell, collapsible ModuleRail, TopBar, ThemeToggle, moduleRegistry.ts
   modules/
     sql-lab/             # Isolated SQL Performance Lab UI
+    plan-diff/           # Zero-Trust 100% local EXPLAIN JSON diff & PR Markdown exporter
     warehouse/           # Warehouse Explorer UI
     roadmap/             # Planned module architecture previews (ETL Lab, Data Quality Monitor)
 ```

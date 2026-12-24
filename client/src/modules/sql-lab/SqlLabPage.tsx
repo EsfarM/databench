@@ -13,6 +13,7 @@ import {
   ChevronDown,
   ChevronUp,
   Copy,
+  FileText,
   History,
   Lightbulb,
   Loader2,
@@ -39,6 +40,7 @@ import { EditorPanel } from './EditorPanel';
 import { IndexPanel } from './IndexPanel';
 import { PlanTreeDiff } from './PlanTreeDiff';
 import { RunHistory } from './RunHistory';
+import { PrMarkdownModal } from '../plan-diff/PrMarkdownModal';
 
 function MetricCard({
   label,
@@ -189,6 +191,7 @@ export function SqlLabPage() {
   const [showIndexes, setShowIndexes] = useState(true);
   const [showHint, setShowHint] = useState(false);
   const [showSampleRows, setShowSampleRows] = useState(false);
+  const [showPrModal, setShowPrModal] = useState(false);
 
   const [recentRuns, setRecentRuns] = useState<SavedBenchmarkSummary[]>([]);
   const [loadingRuns, setLoadingRuns] = useState(false);
@@ -737,6 +740,15 @@ export function SqlLabPage() {
                 <span>{showSampleRows ? 'Hide Sample' : 'Sample Output'}</span>
               </button>
 
+              <button
+                type="button"
+                onClick={() => setShowPrModal(true)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/10 px-3 py-1.5 text-xs font-semibold text-cyan-700 transition hover:bg-cyan-500/20 dark:text-cyan-300"
+              >
+                <FileText className="h-3.5 w-3.5" />
+                <span>Copy PR Markdown</span>
+              </button>
+
               {savedPermalink ? (
                 <button
                   type="button"
@@ -856,6 +868,33 @@ export function SqlLabPage() {
         onSelectRun={(id) => navigate(`/sql-lab/run/${id}`)}
         onClose={() => setShowHistory(false)}
       />
+
+      {benchmark && (
+        <PrMarkdownModal
+          open={showPrModal}
+          onClose={() => setShowPrModal(false)}
+          title={
+            activeChallenge
+              ? `SQL Benchmark: ${activeChallenge.title}`
+              : 'PostgreSQL SQL Benchmark Diff'
+          }
+          labelA={benchmark.queryB ? 'Query A (Baseline)' : 'Query Execution'}
+          labelB="Query B (Optimized)"
+          planA={benchmark.queryA.plan}
+          planB={benchmark.queryB?.plan ?? null}
+          sqlA={benchmark.queryA.normalizedSql}
+          sqlB={benchmark.queryB?.normalizedSql}
+          iterationsNote={`${benchmark.iterations}x benchmark run(s)`}
+          equivalenceNote={
+            benchmark.equivalence
+              ? benchmark.equivalence.matches
+                ? `Output Matches (${benchmark.equivalence.rowCountA.toLocaleString('en-US')} rows)`
+                : 'Output Differs'
+              : undefined
+          }
+          sourceLabel="DataBench SQL Performance Lab"
+        />
+      )}
     </div>
   );
 }

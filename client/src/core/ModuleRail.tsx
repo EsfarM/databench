@@ -66,15 +66,22 @@ export function ModuleRail({ collapsed, onToggleCollapse }: ModuleRailProps) {
                   to={mod.route}
                   title={collapsed ? mod.name : undefined}
                   className={({ isActive }) =>
-                    `group flex items-center gap-2.5 rounded-lg px-2.5 py-2 text-sm font-medium transition ${
+                    `group flex items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-sm font-medium transition ${
                       isActive
                         ? 'bg-cyan-500/10 text-cyan-700 ring-1 ring-cyan-500/20 dark:bg-cyan-500/15 dark:text-cyan-300 dark:ring-cyan-400/20'
                         : 'text-slate-600 hover:bg-slate-100 hover:text-slate-900 dark:text-slate-300 dark:hover:bg-slate-800/70 dark:hover:text-white'
                     }`
                   }
                 >
-                  <Icon className="h-4 w-4 shrink-0" />
-                  {!collapsed && <span className="truncate">{mod.name}</span>}
+                  <span className="flex min-w-0 items-center gap-2.5">
+                    <Icon className="h-4 w-4 shrink-0" />
+                    {!collapsed && <span className="truncate">{mod.name}</span>}
+                  </span>
+                  {!collapsed && mod.badge && (
+                    <span className="shrink-0 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                      {mod.badge}
+                    </span>
+                  )}
                 </NavLink>
               );
             })}
