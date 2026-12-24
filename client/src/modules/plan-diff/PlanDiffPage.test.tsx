@@ -100,4 +100,19 @@ describe('PlanDiffPage zero-trust UI', () => {
     expect(writeText).toHaveBeenCalledTimes(1);
     expect(writeText.mock.calls[0][0]).toContain('| **Execution Time** |');
   });
+
+  it('handles structurally malformed Plan JSON inline without crashing the page', async () => {
+    const user = userEvent.setup();
+    render(<PlanDiffPage />);
+
+    const textareaA = screen.getByLabelText('Plan A EXPLAIN JSON input');
+    await user.clear(textareaA);
+    await user.paste('{"Plan":{"Node Type":"X","Plans":"oops"}}');
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(/Plan/i);
+    expect(
+      screen.getByText('100% Local in Browser - No plan data leaves your device')
+    ).toBeInTheDocument();
+  });
 });

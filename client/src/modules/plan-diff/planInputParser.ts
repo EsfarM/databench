@@ -210,12 +210,43 @@ function unescapeQuotedCsvJson(input: string): { cleaned: string; modified: bool
   return { cleaned: body, modified };
 }
 
-function isPlanNode(value: unknown): value is RawExplainPlanNode {
-  return (
-    typeof value === 'object' &&
-    value !== null &&
-    typeof (value as Record<string, unknown>)['Node Type'] === 'string'
-  );
+const MAX_PLAN_DEPTH = 256;
+
+function isPlanNode(value: unknown, depth = 0): value is RawExplainPlanNode {
+  if (depth > MAX_PLAN_DEPTH) return false;
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record['Node Type'] !== 'string' ||
+    record['Node Type'].trim().length === 0
+  ) {
+    return false;
+  }
+
+  if (record.Plans !== undefined) {
+    if (!Array.isArray(record.Plans)) {
+      return false;
+    }
+    for (const child of record.Plans) {
+      if (!isPlanNode(child, depth + 1)) {
+        return false;
+      }
+    }
+  }
+
+  if (record['Sort Key'] !== undefined) {
+    if (
+      !Array.isArray(record['Sort Key']) ||
+      !record['Sort Key'].every((key) => typeof key === 'string')
+    ) {
+      return false;
+    }
+  }
+
+  return true;
 }
 
 function extractEnvelope(parsed: unknown): {
@@ -300,6 +331,20 @@ function tryJsonParse(text: string): { ok: true; value: unknown } | { ok: false;
 }
 
 export function parseExplainPlanInput(rawInput: string): ParseExplainResult {
+  try {
+    return parseExplainPlanInputInternal(rawInput);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'Malformed execution plan structure.';
+    return {
+      ok: false,
+      errorCode: 'MISSING_PLAN_OBJECT',
+      error: `Could not analyze execution plan structure (${detail}). Copy the full output of EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON).`,
+      hintCommand: RECOMMENDED_EXPLAIN_COMMAND,
+    };
+  }
+}
+
+function parseExplainPlanInputInternal(rawInput: string): ParseExplainResult {
   const trimmed = rawInput.trim();
   if (!trimmed) {
     return {
@@ -392,18 +437,28 @@ export function parseExplainPlanInput(rawInput: string): ParseExplainResult {
 function buildSuccess(
   envelope: RawExplainEnvelope,
   detectedFormat: DetectedInputFormat
-): ParsedExplainSuccess {
-  const plan = analyzeExplainJson(envelope);
-  const nodeCaps = detectNodeCapabilities(envelope.Plan);
-  const hasAnalyzeTiming =
-    typeof envelope['Execution Time'] === 'number' || nodeCaps.hasAnalyzeTiming;
+): ParseExplainResult {
+  try {
+    const plan = analyzeExplainJson(envelope);
+    const nodeCaps = detectNodeCapabilities(envelope.Plan);
+    const hasAnalyzeTiming =
+      typeof envelope['Execution Time'] === 'number' || nodeCaps.hasAnalyzeTiming;
 
-  return {
-    ok: true,
-    plan,
-    envelope,
-    detectedFormat,
-    hasAnalyzeTiming,
-    hasBuffers: nodeCaps.hasBuffers,
-  };
+    return {
+      ok: true,
+      plan,
+      envelope,
+      detectedFormat,
+      hasAnalyzeTiming,
+      hasBuffers: nodeCaps.hasBuffers,
+    };
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : 'Malformed execution plan node.';
+    return {
+      ok: false,
+      errorCode: 'MISSING_PLAN_OBJECT',
+      error: `Valid JSON was parsed, but its execution plan tree is malformed (${detail}). Copy the full output of EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON).`,
+      hintCommand: RECOMMENDED_EXPLAIN_COMMAND,
+    };
+  }
 }

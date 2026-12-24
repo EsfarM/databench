@@ -152,4 +152,22 @@ Execution Time: 184.620 ms
 
     expect(result.errorCode).toBe('EMPTY');
   });
+
+  it('safely rejects structurally malformed Plan trees without throwing', () => {
+    const malformedInputs = [
+      '{"Plan":{"Node Type":"Seq Scan","Plans":"oops"}}',
+      '{"Plan":{"Node Type":"Seq Scan","Plans":[null]}}',
+      '{"Plan":{"Node Type":"Sort","Plans":[{"Relation Name":"orders"}]}}',
+      '{"Plan":{"Node Type":"Sort","Sort Key":"created_at DESC"}}',
+      '{"Plan":{"Node Type":"   "}}',
+    ];
+
+    for (const input of malformedInputs) {
+      const result = parseExplainPlanInput(input);
+      expect(result.ok).toBe(false);
+      if (result.ok) continue;
+      expect(result.errorCode).toBe('MISSING_PLAN_OBJECT');
+      expect(result.hintCommand).toBe(RECOMMENDED_EXPLAIN_COMMAND);
+    }
+  });
 });
