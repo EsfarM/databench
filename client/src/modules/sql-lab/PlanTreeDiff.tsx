@@ -17,6 +17,8 @@ import type {
 interface PlanTreeDiffProps {
   planA: AnalyzedPlan;
   planB: AnalyzedPlan | null;
+  labelA?: string;
+  labelB?: string;
 }
 
 function getNodeBadgeClass(nodeType: string): string {
@@ -376,22 +378,33 @@ function InsightList({
   );
 }
 
-export function PlanTreeDiff({ planA, planB }: PlanTreeDiffProps) {
+export function PlanTreeDiff({
+  planA,
+  planB,
+  labelA,
+  labelB,
+}: PlanTreeDiffProps) {
+  const paneLabelA =
+    labelA?.trim() || (planB ? 'Query A Plan (Baseline)' : 'Execution Plan');
+  const paneLabelB = labelB?.trim() || 'Query B Plan (Optimized)';
+  const insightTitleA = labelA?.trim()
+    ? `${labelA.trim()} Insights`
+    : planB
+      ? 'Query A Bottleneck Insights'
+      : 'Bottleneck Insights';
+  const insightTitleB = labelB?.trim()
+    ? `${labelB.trim()} Insights`
+    : 'Query B Optimization Insights';
+
   return (
     <div className="space-y-4">
       {/* Bottleneck Insights section */}
       <div
         className={`grid gap-4 ${planB ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`}
       >
-        <InsightList
-          title={planB ? 'Query A Bottleneck Insights' : 'Bottleneck Insights'}
-          insights={planA.insights}
-        />
+        <InsightList title={insightTitleA} insights={planA.insights} />
         {planB && (
-          <InsightList
-            title="Query B Optimization Insights"
-            insights={planB.insights}
-          />
+          <InsightList title={insightTitleB} insights={planB.insights} />
         )}
       </div>
 
@@ -409,15 +422,15 @@ export function PlanTreeDiff({ planA, planB }: PlanTreeDiffProps) {
           className={`grid gap-4 ${planB ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1'}`}
         >
           <PlanPane
-            key={`plan-a-${planA.executionTimeMs}-${planA.nodeCount}`}
-            label={planB ? 'Query A Plan (Baseline)' : 'Execution Plan'}
+            key={`plan-a-${planA.executionTimeMs}-${planA.nodeCount}-${paneLabelA}`}
+            label={paneLabelA}
             accent="amber"
             plan={planA}
           />
           {planB && (
             <PlanPane
-              key={`plan-b-${planB.executionTimeMs}-${planB.nodeCount}`}
-              label="Query B Plan (Optimized)"
+              key={`plan-b-${planB.executionTimeMs}-${planB.nodeCount}-${paneLabelB}`}
+              label={paneLabelB}
               accent="emerald"
               plan={planB}
             />

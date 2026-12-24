@@ -339,5 +339,13 @@ describe('SQL Performance Lab UI components', () => {
     expect(await screen.findByText(/13.52x faster/)).toBeInTheDocument();
     expect(screen.getByText('Output Matches')).toBeInTheDocument();
     expect(screen.getByText('High-waste sequential scan on orders')).toBeInTheDocument();
+
+    // Open Copy PR Markdown modal from SQL Performance Lab results header
+    await user.click(
+      screen.getByRole('button', { name: /Copy PR Markdown/i })
+    );
+    const prPreview = screen.getByTestId('pr-markdown-preview');
+    expect(prPreview).toHaveTextContent('| **Execution Time** | 28.40 ms | 2.10 ms |');
+    expect(prPreview).toHaveTextContent('DataBench SQL Performance Lab');
   });
 });

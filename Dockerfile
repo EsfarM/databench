@@ -4,6 +4,7 @@ WORKDIR /app/client
 COPY client/package.json ./
 RUN npm install
 COPY client/ ./
+COPY server/src/modules/sql-lab/planAnalyzer.ts /app/server/src/modules/sql-lab/planAnalyzer.ts
 RUN npm run build
 
 # Stage 2: Build backend (Express + TypeScript)

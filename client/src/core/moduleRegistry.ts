@@ -2,6 +2,7 @@ import {
   Database,
   Gauge,
   GitBranch,
+  GitCompareArrows,
   ShieldCheck,
   type LucideIcon,
 } from 'lucide-react';
@@ -32,6 +33,17 @@ export const WORKBENCH_MODULES: readonly WorkbenchModuleDefinition[] = [
     status: 'active',
     description:
       'Live A/B PostgreSQL query benchmarking, EXPLAIN plan diffing, and allowlisted index tuning.',
+  },
+  {
+    id: 'plan-diff',
+    name: 'Plan Diff',
+    shortName: 'Plan Diff',
+    route: '/plan-diff',
+    icon: GitCompareArrows,
+    status: 'active',
+    badge: 'Local',
+    description:
+      'Zero-trust, 100% browser-local PostgreSQL EXPLAIN JSON comparison and GitHub PR Markdown exporter.',
   },
   {
     id: 'warehouse',

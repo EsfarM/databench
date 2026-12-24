@@ -63,63 +63,21 @@ export const DEFAULT_PLANNER_SETTINGS: PlannerSettings = {
   enable_nestloop: true,
 };
 
-export interface AnalyzedPlanNode {
-  id: string;
-  nodeType: string;
-  relationName?: string;
-  schema?: string;
-  indexName?: string;
-  alias?: string;
-  joinType?: string;
-  subplanName?: string;
-  filter?: string;
-  indexCond?: string;
-  hashCond?: string;
-  sortKey?: string[];
-  sortMethod?: string;
-  sortSpaceType?: string;
-  sortSpaceUsedKb?: number;
-  startupCost: number;
-  totalCost: number;
-  planRows: number;
-  actualRows: number;
-  actualLoops: number;
-  actualRowsTotal: number;
-  rowsRemovedByFilter: number;
-  heapFetches?: number;
-  actualTotalTimeMs: number;
-  exclusiveTimeMs: number;
-  percentOfTotal: number;
-  inclusivePercentOfTotal: number;
-  sharedHitBlocks: number;
-  sharedReadBlocks: number;
-  tempReadBlocks: number;
-  tempWrittenBlocks: number;
-  estimationRatio: number;
-  estimationDirection: 'accurate' | 'under' | 'over';
-  estimationWarning: boolean;
-  children: AnalyzedPlanNode[];
-}
+import type {
+  AnalyzedPlan,
+  AnalyzedPlanNode,
+  PlanInsight,
+  RawExplainEnvelope,
+  RawExplainPlanNode,
+} from '../../../server/src/modules/sql-lab/planAnalyzer';
 
-export interface PlanInsight {
-  severity: 'warning' | 'info' | 'success';
-  title: string;
-  detail: string;
-  nodeId?: string;
-  nodeType?: string;
-}
-
-export interface AnalyzedPlan {
-  planningTimeMs: number;
-  executionTimeMs: number;
-  totalSharedHitBlocks: number;
-  totalSharedReadBlocks: number;
-  cacheHitRatio: number;
-  actualRows: number;
-  nodeCount: number;
-  root: AnalyzedPlanNode;
-  insights: PlanInsight[];
-}
+export type {
+  AnalyzedPlan,
+  AnalyzedPlanNode,
+  PlanInsight,
+  RawExplainEnvelope,
+  RawExplainPlanNode,
+};
 
 export interface IterationTiming {
   iteration: number;
