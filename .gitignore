@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+server/dist/
+client/dist/
+*.tsbuildinfo
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# Logs and local data
+*.log
+.embedded-pg/
+.pgdata/
+coverage/
+.worktrees/
+
+# OS and IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

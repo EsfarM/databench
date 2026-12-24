@@ -1,0 +1,14 @@
+{
+  "name": "databench",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DataBench - Modular Data Engineering Workbench with a live SQL Performance Lab",
+  "scripts": {
+    "dev:server": "pnpm --dir server dev",
+    "dev:client": "pnpm --dir client dev",
+    "build": "pnpm --dir server build && pnpm --dir client build",
+    "typecheck": "pnpm --dir server typecheck && pnpm --dir client typecheck",
+    "lint": "pnpm --dir server lint && pnpm --dir client lint",
+    "test": "pnpm --dir server test && pnpm --dir client test"
+  }
+}
