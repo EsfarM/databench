@@ -23,6 +23,9 @@
 ### Zero-Trust Plan Diff: 100% Local EXPLAIN JSON Comparison & PR Export
 ![Zero-Trust Plan Diff Tool](docs/plan-diff-tool.png)
 
+### Schema Sandbox: In-Browser PostgreSQL WASM, Synthetic Skew & Index Lab
+![Schema Sandbox](docs/schema-sandbox.png)
+
 ### Warehouse Explorer: Schema Catalog, Sizes & Live Previews
 ![Warehouse Explorer](docs/warehouse-explorer.png)
 
@@ -46,6 +49,12 @@
 - **Side-by-Side Diff & Built-In Samples:** Compare Baseline vs. Optimized plans or inspect a single plan with custom labels, Execution/Planning/Buffer deltas, Scan & Spill transition badges (e.g. disk sort eliminated, `Seq Scan -> Index Only Scan`, `Nested Loop -> Hash Join`), and 2 built-in sample pairs.
 - **GitHub-Ready PR Markdown Exporter:** Preview and copy a formatted Markdown diff table, resolved/remaining bottleneck findings, and optional collapsed `<details>` SQL snippets.
 
+### Module 3: Schema Sandbox (`/sandbox`)
+- **"Clone the Shape, Not the Data" In-Browser PostgreSQL (WASM):** Powered by `@electric-sql/pglite` running inside a dedicated ES Web Worker (`pglite.worker.ts`) and lazy-loaded only on `/sandbox` so visitors on `/sql-lab` or `/plan-diff` never download the WASM bundle.
+- **Paste DDL + `pg_dump` Sanitizer + 3 Schema Presets:** Paste your own `CREATE TABLE` DDL or `pg_dump --schema-only` dumps (auto-strips `SET`, `pg_catalog.set_config`, `OWNER TO`, `TABLESPACE`, and `CREATE EXTENSION` directives) or load 1-click presets (`Multi-Tenant SaaS Events`, `Financial Ledger`, `Logistics Tracking`) with a live introspected Schema Tree.
+- **Smart Synthetic Data Generator:** Topologically orders parent tables before child tables from `pg_constraint` foreign keys, safely handles self-referencing FKs, supports Uniform vs. Skewed (80/20 power-law) distributions, configurable NULL ratios (`0%`, `10%`, `30%`), and realistic type-aware set-based `generate_series` inserts followed by automatic `ANALYZE`.
+- **Freeform Custom Index Console & Local A/B Benchmarker:** Execute arbitrary `CREATE INDEX` / `DROP INDEX` statements with live `pg_relation_size` metrics, run side-by-side `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` benchmarks inside read-only transactions with per-session `SET LOCAL` planner toggles, verify deterministic SHA-256 `Output Matches` equivalence, inspect `PlanTreeDiff`, export PR Markdown, or reset the worker at any time.
+
 ### Warehouse Explorer (`/warehouse`)
 - Inspect all 5 shared `warehouse.*` tables (`customers`, `products`, `orders`, `order_items`, `shipments`) with exact row counts, table vs. index disk footprints, column schemas, active index definitions, and live 20-row previews.
 
@@ -68,6 +77,7 @@ client/src/
   modules/
     sql-lab/             # Isolated SQL Performance Lab UI
     plan-diff/           # Zero-Trust 100% local EXPLAIN JSON diff & PR Markdown exporter
+    sandbox/             # Lazy-loaded PGlite WASM Schema Sandbox, DDL sanitizer & data synthesizer
     warehouse/           # Warehouse Explorer UI
     roadmap/             # Planned module architecture previews (ETL Lab, Data Quality Monitor)
 ```
