@@ -38,6 +38,8 @@ const ALLOWED_PLANNER_KEYS: readonly (keyof PlannerSettings)[] = [
 ];
 
 const MAX_FINGERPRINT_ROWS = 5000;
+const MAX_FINGERPRINT_ROW_BYTES = 16_384;
+const MAX_FINGERPRINT_TOTAL_BYTES = 16 * 1024 * 1024;
 const SAMPLE_PREVIEW_LIMIT = 20;
 
 export interface IterationTiming {
@@ -68,6 +70,7 @@ export interface QueryBenchmarkMetrics {
 
 export interface EquivalenceResult {
   matches: boolean;
+  inconclusive?: boolean;
   rowCountA: number;
   rowCountB: number;
   fingerprintA: string;
@@ -110,22 +113,41 @@ function round(val: number, decimals = 2): number {
   return Math.round(val * factor) / factor;
 }
 
-function canonicalizeValue(value: unknown): unknown {
-  if (value === null || value === undefined) {
-    return null;
-  }
-  if (Array.isArray(value)) {
-    return value.map(canonicalizeValue);
-  }
-  if (typeof value === 'object') {
-    const obj = value as Record<string, unknown>;
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(obj).sort()) {
-      sorted[key] = canonicalizeValue(obj[key]);
+function hasTopLevelOrderBy(sql: string): boolean {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    if (inSingle) {
+      if (ch === "'" && sql[i + 1] === "'") {
+        i += 1;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
     }
-    return sorted;
+    if (inDouble) {
+      if (ch === '"' && sql[i + 1] === '"') {
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && /^ORDER\s+BY\b/i.test(sql.slice(i))) {
+      return true;
+    }
   }
-  return value;
+  return false;
 }
 
 async function applyReadOnlySandbox(
@@ -148,11 +170,12 @@ async function runExplainIteration(
   plannerSettings: PlannerSettings
 ): Promise<AnalyzedPlan> {
   const client = await pool.connect();
+  let destroyClient = false;
   try {
     await applyReadOnlySandbox(client, plannerSettings);
 
     const res = await client.query<{ 'QUERY PLAN': RawExplainEnvelope[] }>(
-      `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${normalizedSql}`
+      `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)\n${normalizedSql}`
     );
 
     await client.query('COMMIT');
@@ -167,11 +190,11 @@ async function runExplainIteration(
     try {
       await client.query('ROLLBACK');
     } catch {
-      // Ignore rollback failure
+      destroyClient = true;
     }
     throw err;
   } finally {
-    client.release();
+    client.release(destroyClient);
   }
 }
 
@@ -187,11 +210,25 @@ async function computeResultFingerprint(
   sampleRows: Record<string, unknown>[];
 }> {
   const client = await pool.connect();
+  let destroyClient = false;
   try {
     await applyReadOnlySandbox(client, plannerSettings);
 
-    const wrappedSql = `SELECT row_to_json(_db_src)::text AS row_json FROM (${normalizedSql}) AS _db_src LIMIT ${MAX_FINGERPRINT_ROWS + 1}`;
-    const res = await client.query<{ row_json: string }>(wrappedSql);
+    // Cap per-row text payload inside PostgreSQL to prevent OOM from giant string columns,
+    // and wrap query with newlines so trailing `--` comments cannot comment out the closing paren.
+    const wrappedSql = `
+      SELECT
+        LEFT(_row_txt, ${MAX_FINGERPRINT_ROW_BYTES + 1}) AS row_json,
+        octet_length(_row_txt) AS row_bytes
+      FROM (
+        SELECT row_to_json(_db_src)::text AS _row_txt
+        FROM (
+${normalizedSql}
+        ) AS _db_src
+        LIMIT ${MAX_FINGERPRINT_ROWS + 1}
+      ) AS _bounded
+    `;
+    const res = await client.query<{ row_json: string; row_bytes: number }>(wrappedSql);
 
     await client.query('COMMIT');
 
@@ -200,26 +237,49 @@ async function computeResultFingerprint(
       ? res.rows.slice(0, MAX_FINGERPRINT_ROWS)
       : res.rows;
 
-    const canonicalStrings: string[] = [];
+    const rawRowStrings: string[] = [];
     const sampleRows: Record<string, unknown>[] = [];
     let columns: string[] = [];
+    let cumulativeBytes = 0;
 
     for (let i = 0; i < rowsToProcess.length; i += 1) {
-      const parsed = JSON.parse(rowsToProcess[i].row_json) as Record<string, unknown>;
-      if (i === 0 && parsed && typeof parsed === 'object') {
-        columns = Object.keys(parsed);
+      const rowBytes = Number(rowsToProcess[i].row_bytes ?? 0);
+      if (rowBytes > MAX_FINGERPRINT_ROW_BYTES) {
+        throw new AppError(
+          `Query result row exceeds maximum allowed ${MAX_FINGERPRINT_ROW_BYTES.toLocaleString('en-US')}-byte payload limit.`,
+          400,
+          'RESULT_TOO_LARGE'
+        );
       }
+
+      const rawJson = rowsToProcess[i].row_json;
+      cumulativeBytes += rowBytes;
+      if (cumulativeBytes > MAX_FINGERPRINT_TOTAL_BYTES) {
+        throw new AppError(
+          'Query result payload exceeds maximum allowed 16 MB fingerprint buffer.',
+          400,
+          'RESULT_TOO_LARGE'
+        );
+      }
+
       if (i < SAMPLE_PREVIEW_LIMIT) {
+        const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+        if (i === 0 && parsed && typeof parsed === 'object') {
+          columns = Object.keys(parsed);
+        }
         sampleRows.push(parsed);
       }
-      canonicalStrings.push(JSON.stringify(canonicalizeValue(parsed)));
+
+      // Hash raw PostgreSQL row_to_json text directly to preserve duplicate column names
+      // and full >53-bit BIGINT / high-precision NUMERIC digits without IEEE-754 coercion.
+      rawRowStrings.push(rawJson);
     }
 
     // Sort lexicographically so identical multisets with different join orders match
-    canonicalStrings.sort();
+    rawRowStrings.sort();
 
     const hash = crypto.createHash('sha256');
-    for (const line of canonicalStrings) {
+    for (const line of rawRowStrings) {
       hash.update(line);
       hash.update('\n');
     }
@@ -235,11 +295,11 @@ async function computeResultFingerprint(
     try {
       await client.query('ROLLBACK');
     } catch {
-      // Ignore rollback failure
+      destroyClient = true;
     }
     throw err;
   } finally {
-    client.release();
+    client.release(destroyClient);
   }
 }
 
@@ -338,10 +398,17 @@ function buildEquivalence(
   const hashMatch = a.fingerprint === b.fingerprint;
   const matches = rowCountMatch && hashMatch;
   const truncated = a.fingerprintTruncated || b.fingerprintTruncated;
+  const unorderedTruncated =
+    truncated &&
+    rowCountMatch &&
+    !hashMatch &&
+    (!hasTopLevelOrderBy(a.normalizedSql) || !hasTopLevelOrderBy(b.normalizedSql));
 
   let reason = 'Row counts and sorted output fingerprints match exactly.';
   if (!rowCountMatch) {
     reason = `Row count differs: Query A returned ${a.actualRows} rows while Query B returned ${b.actualRows} rows.`;
+  } else if (unorderedTruncated) {
+    reason = `Inconclusive: both queries returned ${a.actualRows} rows (> ${MAX_FINGERPRINT_ROWS} sample cap) without a top-level ORDER BY, so different scan orders sampled different subsets.`;
   } else if (!hashMatch) {
     reason =
       'Row counts match, but column names or row values differ between Query A and Query B.';
@@ -351,6 +418,7 @@ function buildEquivalence(
 
   return {
     matches,
+    inconclusive: unorderedTruncated || undefined,
     rowCountA: a.actualRows,
     rowCountB: b.actualRows,
     fingerprintA: a.fingerprint,

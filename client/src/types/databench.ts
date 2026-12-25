@@ -107,6 +107,7 @@ export interface QueryBenchmarkMetrics {
 
 export interface EquivalenceResult {
   matches: boolean;
+  inconclusive?: boolean;
   rowCountA: number;
   rowCountB: number;
   fingerprintA: string;

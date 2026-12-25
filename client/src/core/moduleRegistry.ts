@@ -1,5 +1,6 @@
 import {
   Database,
+  FlaskConical,
   Gauge,
   GitBranch,
   GitCompareArrows,
@@ -44,6 +45,17 @@ export const WORKBENCH_MODULES: readonly WorkbenchModuleDefinition[] = [
     badge: 'Local',
     description:
       'Zero-trust, 100% browser-local PostgreSQL EXPLAIN JSON comparison and GitHub PR Markdown exporter.',
+  },
+  {
+    id: 'sandbox',
+    name: 'Schema Sandbox',
+    shortName: 'Sandbox',
+    route: '/sandbox',
+    icon: FlaskConical,
+    status: 'active',
+    badge: 'WASM',
+    description:
+      'Clone the shape, not the data. Paste DDL, synthesize skewed rows, tune custom indexes, and run A/B EXPLAIN benchmarks in-browser.',
   },
   {
     id: 'warehouse',
