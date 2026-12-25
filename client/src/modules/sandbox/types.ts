@@ -29,6 +29,14 @@ export interface SandboxForeignKey {
   referencedColumn: string;
 }
 
+export interface SandboxForeignKeyGroup {
+  constraintName: string;
+  columns: string[];
+  referencedSchema: string;
+  referencedTable: string;
+  referencedColumns: string[];
+}
+
 export interface SandboxCheckConstraint {
   name: string;
   definition: string;
@@ -41,6 +49,8 @@ export interface SandboxIndex {
   definition: string;
   isPrimary: boolean;
   isUnique: boolean;
+  isConstraintBacked: boolean;
+  constraintName: string | null;
   sizeBytes: number;
   sizePretty: string;
 }
@@ -57,6 +67,7 @@ export interface SandboxTable {
   columns: SandboxColumn[];
   primaryKeyColumns: string[];
   foreignKeys: SandboxForeignKey[];
+  foreignKeyGroups?: SandboxForeignKeyGroup[];
   uniqueColumnGroups: string[][];
   checkConstraints: SandboxCheckConstraint[];
   indexes: SandboxIndex[];

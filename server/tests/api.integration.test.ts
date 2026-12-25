@@ -275,4 +275,71 @@ describe('DataBench API integration tests', () => {
 
     await request(app).post('/api/sql-lab/indexes/reset').expect(200);
   });
+
+  it('hardens equivalence hashing against trailing comments, duplicate columns, 64-bit BIGINT precision, oversized rows, and Unicode/XML sandbox bypasses', async () => {
+    // 1. Trailing -- comment succeeds
+    const trailingRes = await request(app)
+      .post('/api/sql-lab/benchmark')
+      .send({
+        mode: 'single',
+        iterations: 1,
+        queryA: 'SELECT id FROM warehouse.orders LIMIT 5 -- trailing comment',
+      })
+      .expect(200);
+    expect(trailingRes.body.queryA.actualRows).toBe(5);
+
+    // 2. Duplicate column names must NOT produce false-positive Output Matches
+    const dupColRes = await request(app)
+      .post('/api/sql-lab/benchmark')
+      .send({
+        mode: 'ab',
+        iterations: 1,
+        queryA: 'SELECT 1 AS id, 2 AS id',
+        queryB: 'SELECT 99 AS id, 2 AS id',
+      })
+      .expect(200);
+    expect(dupColRes.body.equivalence.matches).toBe(false);
+
+    // 3. 64-bit BIGINT values above Number.MAX_SAFE_INTEGER must NOT collapse to the same double
+    const bigIntRes = await request(app)
+      .post('/api/sql-lab/benchmark')
+      .send({
+        mode: 'ab',
+        iterations: 1,
+        queryA: 'SELECT 9007199254740993::bigint AS big_id',
+        queryB: 'SELECT 9007199254740992::bigint AS big_id',
+      })
+      .expect(200);
+    expect(bigIntRes.body.equivalence.matches).toBe(false);
+
+    // 4. Oversized row payloads are rejected cleanly instead of OOMing Express
+    const bigRowRes = await request(app)
+      .post('/api/sql-lab/benchmark')
+      .send({
+        mode: 'single',
+        iterations: 1,
+        queryA: "SELECT repeat('x', 20000) AS blob",
+      })
+      .expect(400);
+    expect(bigRowRes.body.code).toBe('RESULT_TOO_LARGE');
+
+    // 5. Unicode-escaped identifiers and query_to_xmlschema are rejected
+    await request(app)
+      .post('/api/sql-lab/benchmark')
+      .send({
+        mode: 'single',
+        iterations: 1,
+        queryA: 'SELECT U&"set_\\0063onfig"(\'statement_timeout\', \'0\', false)',
+      })
+      .expect(400);
+
+    await request(app)
+      .post('/api/sql-lab/benchmark')
+      .send({
+        mode: 'single',
+        iterations: 1,
+        queryA: "SELECT query_to_xmlschema('SELECT 1', true, false, '')",
+      })
+      .expect(400);
+  });
 });

@@ -15,11 +15,13 @@ import type {
   QueryBenchmarkMetrics,
 } from '../../types/databench';
 import { qualifyTableName, quoteIdent, quoteQualified } from './dataSynthesizer';
+import { sha256Hex } from './sha256';
 import type {
   SandboxBenchmarkRequest,
   SandboxCheckConstraint,
   SandboxColumn,
   SandboxForeignKey,
+  SandboxForeignKeyGroup,
   SandboxIndex,
   SandboxSchemaSnapshot,
   SandboxTable,
@@ -41,20 +43,38 @@ const ALLOWED_PLANNER_KEYS: readonly (keyof PlannerSettings)[] = [
 ];
 
 const MAX_FINGERPRINT_ROWS = 5000;
+const MAX_FINGERPRINT_ROW_BYTES = 16_384;
+const MAX_FINGERPRINT_TOTAL_BYTES = 16 * 1024 * 1024;
 const SAMPLE_PREVIEW_LIMIT = 20;
 
 let db: PGlite | null = null;
+let dbInitPromise: Promise<PGlite> | null = null;
 let cachedPostgresVersion = 'PostgreSQL (PGlite WASM)';
 
+// Strict FIFO queue serializing every worker message against PGlite's single connection
+let requestQueue: Promise<void> = Promise.resolve();
+
 async function ensureDb(): Promise<PGlite> {
-  if (!db) {
-    db = await PGlite.create();
-    const ver = await db.query<{ version: string }>('SELECT version() AS version;');
-    const raw = ver.rows[0]?.version ?? 'PostgreSQL (PGlite WASM)';
-    const shortMatch = raw.match(/PostgreSQL\s+[\d.]+/i);
-    cachedPostgresVersion = shortMatch ? `${shortMatch[0]} (PGlite WASM)` : raw;
+  if (db) {
+    return db;
   }
-  return db;
+  if (!dbInitPromise) {
+    dbInitPromise = (async () => {
+      const instance = await PGlite.create();
+      const ver = await instance.query<{ version: string }>(
+        'SELECT version() AS version;'
+      );
+      const raw = ver.rows[0]?.version ?? 'PostgreSQL (PGlite WASM)';
+      const shortMatch = raw.match(/PostgreSQL\s+[\d.]+/i);
+      cachedPostgresVersion = shortMatch ? `${shortMatch[0]} (PGlite WASM)` : raw;
+      db = instance;
+      return instance;
+    })().catch((err) => {
+      dbInitPromise = null;
+      throw err;
+    });
+  }
+  return dbInitPromise;
 }
 
 function round(val: number, decimals = 2): number {
@@ -62,32 +82,68 @@ function round(val: number, decimals = 2): number {
   return Math.round(val * factor) / factor;
 }
 
-function canonicalizeValue(value: unknown): unknown {
-  if (value === null || value === undefined) {
-    return null;
-  }
-  if (Array.isArray(value)) {
-    return value.map(canonicalizeValue);
-  }
-  if (typeof value === 'object') {
-    const obj = value as Record<string, unknown>;
-    const sorted: Record<string, unknown> = {};
-    for (const key of Object.keys(obj).sort()) {
-      sorted[key] = canonicalizeValue(obj[key]);
-    }
-    return sorted;
-  }
-  return value;
-}
-
 async function sha256HexPrefix(lines: string[]): Promise<string> {
   const payload = lines.length > 0 ? `${lines.join('\n')}\n` : '';
-  const bytes = new TextEncoder().encode(payload);
-  const digest = await crypto.subtle.digest('SHA-256', bytes);
-  const hex = Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
+  const hex = await sha256Hex(payload);
   return hex.slice(0, 16);
+}
+
+function hasTopLevelOrderBy(sql: string): boolean {
+  let depth = 0;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < sql.length; i += 1) {
+    const ch = sql[i];
+    if (inSingle) {
+      if (ch === "'" && sql[i + 1] === "'") {
+        i += 1;
+      } else if (ch === "'") {
+        inSingle = false;
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"' && sql[i + 1] === '"') {
+        i += 1;
+      } else if (ch === '"') {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === '-' && sql[i + 1] === '-') {
+      while (i < sql.length && sql[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && sql[i + 1] === '*') {
+      let cDepth = 1;
+      i += 2;
+      while (i < sql.length && cDepth > 0) {
+        if (sql[i] === '/' && sql[i + 1] === '*') {
+          cDepth += 1;
+          i += 2;
+        } else if (sql[i] === '*' && sql[i + 1] === '/') {
+          cDepth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      i -= 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth = Math.max(0, depth - 1);
+    } else if (depth === 0 && /^ORDER\s+BY\b/i.test(sql.slice(i))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function normalizeBenchmarkSql(rawSql: string): string {
@@ -96,7 +152,7 @@ function normalizeBenchmarkSql(rawSql: string): string {
     throw new Error('SQL query cannot be empty.');
   }
 
-  // Strip leading comments to verify the statement starts with SELECT or WITH
+  // Strip leading comments to verify the statement starts with SELECT, WITH, VALUES, or TABLE
   let stripped = trimmed;
   while (stripped.startsWith('--') || stripped.startsWith('/*')) {
     if (stripped.startsWith('--')) {
@@ -110,11 +166,142 @@ function normalizeBenchmarkSql(rawSql: string): string {
 
   if (!/^(?:SELECT|WITH|VALUES|TABLE)\b/i.test(stripped)) {
     throw new Error(
-      'Benchmark queries must be read-only SELECT or WITH ... SELECT statements. Use the Custom Index Console for DDL.'
+      'Benchmark queries must be read-only SELECT or WITH ... SELECT statements. Use the Custom Index Console for index DDL.'
     );
   }
 
   return trimmed;
+}
+
+/**
+ * Validate that statements submitted to the Custom Index Console are restricted to
+ * index management and statistics maintenance (CREATE [UNIQUE] INDEX, DROP INDEX,
+ * REINDEX, ANALYZE, VACUUM) so transaction blocks (BEGIN) or table drops cannot
+ * wedge the PGlite session or desync dependent panels.
+ */
+function validateIndexConsoleSql(rawSql: string): string[] {
+  const statements: { normalized: string; raw: string }[] = [];
+  let buf = '';
+  let rawBuf = '';
+  let i = 0;
+  const n = rawSql.length;
+
+  while (i < n) {
+    const ch = rawSql[i];
+    const next = i + 1 < n ? rawSql[i + 1] : '';
+
+    // Line comment
+    if (ch === '-' && next === '-') {
+      const start = i;
+      i += 2;
+      while (i < n && rawSql[i] !== '\n') i += 1;
+      buf += ' ';
+      rawBuf += rawSql.slice(start, i);
+      continue;
+    }
+
+    // Block comment
+    if (ch === '/' && next === '*') {
+      const start = i;
+      let depth = 1;
+      i += 2;
+      while (i < n && depth > 0) {
+        if (rawSql[i] === '/' && rawSql[i + 1] === '*') {
+          depth += 1;
+          i += 2;
+        } else if (rawSql[i] === '*' && rawSql[i + 1] === '/') {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
+      buf += ' ';
+      rawBuf += rawSql.slice(start, i);
+      continue;
+    }
+
+    // Single-quoted or E'...' string literal
+    if (ch === "'" || ((ch === 'e' || ch === 'E') && next === "'")) {
+      const start = i;
+      const isEsc = ch !== "'";
+      if (isEsc) i += 1;
+      i += 1;
+      while (i < n) {
+        if (isEsc && rawSql[i] === '\\' && i + 1 < n) {
+          i += 2;
+          continue;
+        }
+        if (rawSql[i] === "'") {
+          if (rawSql[i + 1] === "'") {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      buf += " '' ";
+      rawBuf += rawSql.slice(start, i);
+      continue;
+    }
+
+    // Double-quoted identifier
+    if (ch === '"') {
+      const start = i;
+      i += 1;
+      while (i < n) {
+        if (rawSql[i] === '"') {
+          if (rawSql[i + 1] === '"') {
+            i += 2;
+            continue;
+          }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      buf += ' "ident" ';
+      rawBuf += rawSql.slice(start, i);
+      continue;
+    }
+
+    if (ch === ';') {
+      const trimmed = buf.trim();
+      const rawTrimmed = rawBuf.trim();
+      if (trimmed) statements.push({ normalized: trimmed, raw: rawTrimmed });
+      buf = '';
+      rawBuf = '';
+      i += 1;
+      continue;
+    }
+
+    buf += ch;
+    rawBuf += ch;
+    i += 1;
+  }
+
+  const tail = buf.trim();
+  const rawTail = rawBuf.trim();
+  if (tail) statements.push({ normalized: tail, raw: rawTail });
+
+  if (statements.length === 0) {
+    throw new Error('Enter a CREATE INDEX, DROP INDEX, REINDEX, ANALYZE, or VACUUM statement.');
+  }
+
+  const allowedPattern =
+    /^(?:CREATE\s+(?:UNIQUE\s+)?INDEX\b|DROP\s+INDEX\b|REINDEX\b|ANALYZE\b|VACUUM\b)/i;
+
+  for (const stmt of statements) {
+    if (!allowedPattern.test(stmt.normalized)) {
+      throw new Error(
+        'Custom Index Console only permits CREATE [UNIQUE] INDEX, DROP INDEX, REINDEX, ANALYZE, and VACUUM statements. Edit table DDL in Step 1.'
+      );
+    }
+  }
+
+  return statements.map((s) => `${s.raw};`);
 }
 
 async function resetSchemas(pg: PGlite): Promise<void> {
@@ -163,7 +350,7 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
     }
   }
 
-  // 2. Tables and sizes
+  // 2. Regular non-partition tables and sizes
   const tablesRes = await pg.query<{
     schema_name: string;
     table_name: string;
@@ -181,7 +368,8 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
       pg_size_pretty(pg_indexes_size(c.oid)) AS index_size_pretty
     FROM pg_class c
     JOIN pg_namespace n ON n.oid = c.relnamespace
-    WHERE c.relkind IN ('r', 'p')
+    WHERE c.relkind = 'r'
+      AND NOT c.relispartition
       AND n.nspname NOT IN ('pg_catalog', 'information_schema')
       AND n.nspname NOT LIKE 'pg_toast%'
       AND n.nspname NOT LIKE 'pg_temp%'
@@ -226,7 +414,9 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
     JOIN pg_namespace n ON n.nspname = isc.table_schema
     JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = isc.table_name
     JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = isc.column_name AND a.attnum > 0 AND NOT a.attisdropped
-    WHERE isc.table_schema NOT IN ('pg_catalog', 'information_schema')
+    WHERE c.relkind = 'r'
+      AND NOT c.relispartition
+      AND isc.table_schema NOT IN ('pg_catalog', 'information_schema')
       AND isc.table_schema NOT LIKE 'pg_toast%'
       AND isc.table_schema NOT LIKE 'pg_temp%'
     ORDER BY isc.table_schema, isc.table_name, isc.ordinal_position;
@@ -255,6 +445,8 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
     JOIN pg_class c ON c.oid = con.conrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE con.contype IN ('p', 'u')
+      AND c.relkind = 'r'
+      AND NOT c.relispartition
       AND n.nspname NOT IN ('pg_catalog', 'information_schema')
       AND n.nspname NOT LIKE 'pg_toast%'
       AND n.nspname NOT LIKE 'pg_temp%';
@@ -275,12 +467,14 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
     JOIN pg_class c ON c.oid = con.conrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
     WHERE con.contype = 'c'
+      AND c.relkind = 'r'
+      AND NOT c.relispartition
       AND n.nspname NOT IN ('pg_catalog', 'information_schema')
       AND n.nspname NOT LIKE 'pg_toast%'
       AND n.nspname NOT LIKE 'pg_temp%';
   `);
 
-  // 5. Foreign keys from pg_constraint
+  // 5. Foreign keys from pg_constraint (preserving composite key ordinality)
   const fkRes = await pg.query<{
     schema_name: string;
     table_name: string;
@@ -289,6 +483,7 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
     referenced_schema: string;
     referenced_table: string;
     referenced_column: string;
+    ord: number;
   }>(`
     SELECT
       n.nspname AS schema_name,
@@ -297,23 +492,26 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
       a.attname AS column_name,
       rn.nspname AS referenced_schema,
       rc.relname AS referenced_table,
-      ra.attname AS referenced_column
+      ra.attname AS referenced_column,
+      cols.ord::int AS ord
     FROM pg_constraint con
     JOIN pg_class c ON c.oid = con.conrelid
     JOIN pg_namespace n ON n.oid = c.relnamespace
     JOIN pg_class rc ON rc.oid = con.confrelid
     JOIN pg_namespace rn ON rn.oid = rc.relnamespace
-    CROSS JOIN LATERAL unnest(con.conkey, con.confkey) AS cols(src_attnum, ref_attnum)
+    CROSS JOIN LATERAL unnest(con.conkey, con.confkey) WITH ORDINALITY AS cols(src_attnum, ref_attnum, ord)
     JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = cols.src_attnum
     JOIN pg_attribute ra ON ra.attrelid = rc.oid AND ra.attnum = cols.ref_attnum
     WHERE con.contype = 'f'
+      AND c.relkind = 'r'
+      AND NOT c.relispartition
       AND n.nspname NOT IN ('pg_catalog', 'information_schema')
       AND n.nspname NOT LIKE 'pg_toast%'
       AND n.nspname NOT LIKE 'pg_temp%'
-    ORDER BY n.nspname, c.relname, con.conname;
+    ORDER BY n.nspname, c.relname, con.conname, cols.ord;
   `);
 
-  // 6. Indexes from pg_indexes + pg_class + pg_index
+  // 6. Indexes from pg_indexes + pg_class + pg_index + constraint backing info
   const idxRes = await pg.query<{
     schemaname: string;
     tablename: string;
@@ -321,6 +519,8 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
     indexdef: string;
     is_primary: boolean;
     is_unique: boolean;
+    is_constraint_backed: boolean;
+    constraint_name: string | null;
     size_bytes: string | number;
     size_pretty: string;
   }>(`
@@ -331,12 +531,15 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
       pi.indexdef,
       ix.indisprimary AS is_primary,
       ix.indisunique AS is_unique,
+      (con.oid IS NOT NULL) AS is_constraint_backed,
+      con.conname AS constraint_name,
       pg_relation_size(ic.oid)::bigint AS size_bytes,
       pg_size_pretty(pg_relation_size(ic.oid)) AS size_pretty
     FROM pg_indexes pi
     JOIN pg_namespace n ON n.nspname = pi.schemaname
     JOIN pg_class ic ON ic.relnamespace = n.oid AND ic.relname = pi.indexname
     JOIN pg_index ix ON ix.indexrelid = ic.oid
+    LEFT JOIN pg_constraint con ON con.conindid = ic.oid
     WHERE pi.schemaname NOT IN ('pg_catalog', 'information_schema')
       AND pi.schemaname NOT LIKE 'pg_toast%'
       AND pi.schemaname NOT LIKE 'pg_temp%'
@@ -344,7 +547,7 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
   `);
 
   // Group metadata by qualified table name
-  const pkMap = new Map<string, Set<string>>();
+  const pkMap = new Map<string, string[]>();
   const singleUniqueMap = new Map<string, Set<string>>();
   const uniqueGroupsMap = new Map<string, string[][]>();
 
@@ -352,9 +555,7 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
     const key = qualifyTableName(row.schema_name, row.table_name);
     const cols = Array.isArray(row.columns) ? row.columns : [];
     if (row.contype === 'p') {
-      const set = pkMap.get(key) ?? new Set<string>();
-      for (const c of cols) set.add(c);
-      pkMap.set(key, set);
+      pkMap.set(key, cols);
     } else if (row.contype === 'u') {
       if (cols.length === 1) {
         const set = singleUniqueMap.get(key) ?? new Set<string>();
@@ -369,6 +570,9 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
   }
 
   const fkMap = new Map<string, SandboxForeignKey[]>();
+  const fkGroupByTableAndName = new Map<string, SandboxForeignKeyGroup>();
+  const fkGroupsMap = new Map<string, SandboxForeignKeyGroup[]>();
+
   for (const row of fkRes.rows) {
     const key = qualifyTableName(row.schema_name, row.table_name);
     const list = fkMap.get(key) ?? [];
@@ -380,6 +584,24 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
       referencedColumn: row.referenced_column,
     });
     fkMap.set(key, list);
+
+    const groupKey = `${key}::${row.constraint_name}`;
+    let group = fkGroupByTableAndName.get(groupKey);
+    if (!group) {
+      group = {
+        constraintName: row.constraint_name,
+        columns: [],
+        referencedSchema: row.referenced_schema,
+        referencedTable: row.referenced_table,
+        referencedColumns: [],
+      };
+      fkGroupByTableAndName.set(groupKey, group);
+      const grpList = fkGroupsMap.get(key) ?? [];
+      grpList.push(group);
+      fkGroupsMap.set(key, grpList);
+    }
+    group.columns.push(row.column_name);
+    group.referencedColumns.push(row.referenced_column);
   }
 
   const checkMap = new Map<string, SandboxCheckConstraint[]>();
@@ -403,6 +625,8 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
       definition: row.indexdef,
       isPrimary: Boolean(row.is_primary),
       isUnique: Boolean(row.is_unique),
+      isConstraintBacked: Boolean(row.is_constraint_backed),
+      constraintName: row.constraint_name ?? null,
       sizeBytes: Number(row.size_bytes ?? 0),
       sizePretty: row.size_pretty ?? '0 bytes',
     };
@@ -416,12 +640,15 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
   const colsMap = new Map<string, SandboxColumn[]>();
   for (const row of colsRes.rows) {
     const key = qualifyTableName(row.table_schema, row.table_name);
-    const pkSet = pkMap.get(key);
+    const pkCols = pkMap.get(key) ?? [];
+    const pkSet = new Set(pkCols);
     const uniqSet = singleUniqueMap.get(key);
+    const isEnumArray = row.udt_name.startsWith('_');
+    const lookupUdt = isEnumArray ? row.udt_name.slice(1) : row.udt_name;
     const enumVals =
-      row.data_type === 'USER-DEFINED'
-        ? (enumMap.get(`${row.udt_schema}.${row.udt_name}`) ??
-          enumMap.get(row.udt_name) ??
+      row.data_type === 'USER-DEFINED' || isEnumArray
+        ? (enumMap.get(`${row.udt_schema}.${lookupUdt}`) ??
+          enumMap.get(lookupUdt) ??
           null)
         : null;
 
@@ -436,7 +663,7 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
       isIdentity: row.is_identity === 'YES',
       identityGeneration: row.identity_generation,
       isGenerated: row.is_generated === 'ALWAYS',
-      isPrimaryKey: Boolean(pkSet?.has(row.column_name)),
+      isPrimaryKey: pkSet.has(row.column_name),
       isUnique: Boolean(uniqSet?.has(row.column_name)),
       maxLength: row.character_maximum_length,
       numericPrecision: row.numeric_precision,
@@ -470,8 +697,9 @@ async function introspectSchema(pg: PGlite): Promise<SandboxSchemaSnapshot> {
       tableSizePretty: t.table_size_pretty ?? '0 bytes',
       indexSizePretty: t.index_size_pretty ?? '0 bytes',
       columns: colsMap.get(key) ?? [],
-      primaryKeyColumns: Array.from(pkMap.get(key) ?? []),
+      primaryKeyColumns: pkMap.get(key) ?? [],
       foreignKeys: fkMap.get(key) ?? [],
+      foreignKeyGroups: fkGroupsMap.get(key) ?? [],
       uniqueColumnGroups: uniqueGroupsMap.get(key) ?? [],
       checkConstraints: checkMap.get(key) ?? [],
       indexes: indexMap.get(key) ?? [],
@@ -508,7 +736,7 @@ async function runExplainIteration(
   try {
     await applyReadOnlySettings(pg, plannerSettings);
     const res = await pg.query<Record<string, unknown>>(
-      `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${normalizedSql}`
+      `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)\n${normalizedSql}`
     );
     await pg.exec('COMMIT;');
 
@@ -517,8 +745,7 @@ async function runExplainIteration(
       throw new Error('PostgreSQL returned an empty EXPLAIN payload.');
     }
 
-    const rawValue =
-      firstRow['QUERY PLAN'] ?? Object.values(firstRow)[0];
+    const rawValue = firstRow['QUERY PLAN'] ?? Object.values(firstRow)[0];
     const parsed = (
       typeof rawValue === 'string' ? JSON.parse(rawValue) : rawValue
     ) as RawExplainEnvelope[];
@@ -547,8 +774,22 @@ async function computeResultFingerprint(
 }> {
   try {
     await applyReadOnlySettings(pg, plannerSettings);
-    const wrappedSql = `SELECT row_to_json(_db_src)::text AS row_json FROM (${normalizedSql}) AS _db_src LIMIT ${MAX_FINGERPRINT_ROWS + 1}`;
-    const res = await pg.query<{ row_json: string }>(wrappedSql);
+    // Newlines around normalizedSql ensure trailing `--` comments cannot break the closing paren
+    const wrappedSql = `
+      SELECT
+        LEFT(_row_txt, ${MAX_FINGERPRINT_ROW_BYTES + 1}) AS row_json,
+        octet_length(_row_txt) AS row_bytes
+      FROM (
+        SELECT row_to_json(_db_src)::text AS _row_txt
+        FROM (
+${normalizedSql}
+        ) AS _db_src
+        LIMIT ${MAX_FINGERPRINT_ROWS + 1}
+      ) AS _bounded
+    `;
+    const res = await pg.query<{ row_json: string; row_bytes: number }>(
+      wrappedSql
+    );
     await pg.exec('COMMIT;');
 
     const truncated = res.rows.length > MAX_FINGERPRINT_ROWS;
@@ -556,26 +797,42 @@ async function computeResultFingerprint(
       ? res.rows.slice(0, MAX_FINGERPRINT_ROWS)
       : res.rows;
 
-    const canonicalStrings: string[] = [];
+    const rawRowStrings: string[] = [];
     const sampleRows: Record<string, unknown>[] = [];
     let columns: string[] = [];
+    let cumulativeBytes = 0;
 
     for (let i = 0; i < rowsToProcess.length; i += 1) {
-      const parsed = JSON.parse(rowsToProcess[i].row_json) as Record<
-        string,
-        unknown
-      >;
-      if (i === 0 && parsed && typeof parsed === 'object') {
-        columns = Object.keys(parsed);
+      const rowBytes = Number(rowsToProcess[i].row_bytes ?? 0);
+      if (rowBytes > MAX_FINGERPRINT_ROW_BYTES) {
+        throw new Error(
+          `Query result row exceeds maximum allowed ${MAX_FINGERPRINT_ROW_BYTES.toLocaleString('en-US')}-byte payload limit.`
+        );
       }
+
+      const rawJson = rowsToProcess[i].row_json;
+      cumulativeBytes += rowBytes;
+      if (cumulativeBytes > MAX_FINGERPRINT_TOTAL_BYTES) {
+        throw new Error(
+          'Query result payload exceeds maximum allowed 16 MB fingerprint buffer.'
+        );
+      }
+
       if (i < SAMPLE_PREVIEW_LIMIT) {
+        const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+        if (i === 0 && parsed && typeof parsed === 'object') {
+          columns = Object.keys(parsed);
+        }
         sampleRows.push(parsed);
       }
-      canonicalStrings.push(JSON.stringify(canonicalizeValue(parsed)));
+
+      // Hash raw PostgreSQL row_to_json text directly so duplicate column names
+      // and >53-bit BIGINT / high-precision NUMERIC digits are preserved faithfully.
+      rawRowStrings.push(rawJson);
     }
 
-    canonicalStrings.sort();
-    const fingerprint = await sha256HexPrefix(canonicalStrings);
+    rawRowStrings.sort();
+    const fingerprint = await sha256HexPrefix(rawRowStrings);
 
     return {
       fingerprint,
@@ -605,7 +862,11 @@ async function benchmarkSingleQuery(
   const timings: IterationTiming[] = [];
 
   for (let i = 1; i <= iterations; i += 1) {
-    const analyzed = await runExplainIteration(pg, normalizedSql, plannerSettings);
+    const analyzed = await runExplainIteration(
+      pg,
+      normalizedSql,
+      plannerSettings
+    );
     plans.push(analyzed);
     timings.push({
       iteration: i,
@@ -687,10 +948,17 @@ function buildEquivalence(
   const hashMatch = a.fingerprint === b.fingerprint;
   const matches = rowCountMatch && hashMatch;
   const truncated = a.fingerprintTruncated || b.fingerprintTruncated;
+  const unorderedTruncated =
+    truncated &&
+    rowCountMatch &&
+    !hashMatch &&
+    (!hasTopLevelOrderBy(a.normalizedSql) || !hasTopLevelOrderBy(b.normalizedSql));
 
   let reason = 'Row counts and sorted output SHA-256 fingerprints match exactly.';
   if (!rowCountMatch) {
     reason = `Row count differs: Query A returned ${a.actualRows} rows while Query B returned ${b.actualRows} rows.`;
+  } else if (unorderedTruncated) {
+    reason = `Inconclusive: both queries returned ${a.actualRows} rows (> ${MAX_FINGERPRINT_ROWS} sample cap) without a top-level ORDER BY, so different scan orders sampled different subsets.`;
   } else if (!hashMatch) {
     reason =
       'Row counts match, but column names or row values differ between Query A and Query B.';
@@ -700,6 +968,7 @@ function buildEquivalence(
 
   return {
     matches,
+    inconclusive: unorderedTruncated || undefined,
     rowCountA: a.actualRows,
     rowCountB: b.actualRows,
     fingerprintA: a.fingerprint,
@@ -730,10 +999,15 @@ async function handleSynthesize(
     for (const postSql of tblPlan.postInsertSql) {
       await pg.exec(postSql);
     }
-    await pg.exec(tblPlan.analyzeSql);
+    // VACUUM ANALYZE refreshes both planner statistics and visibility maps so
+    // newly seeded tables can achieve true 0-heap-fetch Index Only Scans.
+    await pg.exec(`VACUUM ANALYZE ${quoteQualified(tblPlan.schema, tblPlan.name)};`);
     const durationMs = round(performance.now() - start, 1);
 
-    const regclassLiteral = quoteQualified(tblPlan.schema, tblPlan.name).replace(/'/g, "''");
+    const regclassLiteral = quoteQualified(tblPlan.schema, tblPlan.name).replace(
+      /'/g,
+      "''"
+    );
     const metaRes = await pg.query<{
       cnt: string | number;
       size_bytes: string | number;
@@ -786,8 +1060,18 @@ async function handleRequest(
       const payload = req.payload as { ddl: string };
       const start = performance.now();
       await resetSchemas(pg);
-      if (payload.ddl.trim()) {
-        await pg.exec(payload.ddl);
+      try {
+        if (payload.ddl.trim()) {
+          await pg.exec(payload.ddl);
+        }
+      } catch (err) {
+        // Leave the in-memory DB cleanly reset if DDL failed halfway through
+        try {
+          await resetSchemas(pg);
+        } catch {
+          // Ignore cleanup errors
+        }
+        throw err;
       }
       const schema = await introspectSchema(pg);
       return {
@@ -810,13 +1094,12 @@ async function handleRequest(
 
     case 'execIndexDdl': {
       const payload = req.payload as { sql: string };
-      if (!payload.sql.trim()) {
-        throw new Error('Enter a CREATE INDEX, DROP INDEX, or ANALYZE statement.');
-      }
+      const statements = validateIndexConsoleSql(payload.sql);
       const start = performance.now();
-      await pg.exec(payload.sql);
-      // Run ANALYZE automatically after index DDL so planner stats stay fresh
-      await pg.exec('ANALYZE;');
+      for (const stmt of statements) {
+        await pg.exec(stmt);
+      }
+      await pg.exec('VACUUM ANALYZE;');
       const durationMs = round(performance.now() - start, 1);
       const schema = await introspectSchema(pg);
       return { id: req.id, ok: true, result: { schema, durationMs } };
@@ -834,7 +1117,7 @@ async function handleRequest(
 
     case 'runAnalyze': {
       const start = performance.now();
-      await pg.exec('ANALYZE;');
+      await pg.exec('VACUUM ANALYZE;');
       const durationMs = round(performance.now() - start, 1);
       const schema = await introspectSchema(pg);
       return { id: req.id, ok: true, result: { schema, durationMs } };
@@ -900,11 +1183,11 @@ async function handleRequest(
 
 self.addEventListener('message', (event: MessageEvent<WorkerRpcRequest>) => {
   const req = event.data;
-  void handleRequest(req)
-    .then((res) => {
+  requestQueue = requestQueue.then(async () => {
+    try {
+      const res = await handleRequest(req);
       self.postMessage(res);
-    })
-    .catch((err: unknown) => {
+    } catch (err: unknown) {
       const message =
         err instanceof Error ? err.message : 'Unexpected PGlite worker error.';
       const res: WorkerRpcResponse<WorkerAction> = {
@@ -913,5 +1196,6 @@ self.addEventListener('message', (event: MessageEvent<WorkerRpcRequest>) => {
         error: message,
       };
       self.postMessage(res);
-    });
+    }
+  });
 });

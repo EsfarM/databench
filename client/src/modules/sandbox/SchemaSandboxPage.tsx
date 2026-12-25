@@ -21,7 +21,7 @@ import {
 } from './dataSynthesizer';
 import { sanitizeDdl } from './ddlSanitizer';
 import { IndexConsolePanel } from './IndexConsolePanel';
-import { PGliteSandboxClient, SandboxTimeoutError } from './pgliteClient';
+import { PGliteSandboxClient, SandboxWorkerResetError } from './pgliteClient';
 import { SandboxBenchmarkPanel } from './SandboxBenchmarkPanel';
 import { SCHEMA_PRESETS, type SchemaPreset } from './schemaPresets';
 import { SchemaStepPanel } from './SchemaStepPanel';
@@ -38,6 +38,7 @@ export function SchemaSandboxPage() {
   const initialPreset = SCHEMA_PRESETS[0];
 
   const clientRef = useRef<PGliteSandboxClient | null>(null);
+  const isMountedRef = useRef<boolean>(true);
   const [engineStatus, setEngineStatus] =
     useState<SandboxEngineStatus>('loading');
   const [postgresVersion, setPostgresVersion] = useState<string>(
@@ -98,9 +99,9 @@ export function SchemaSandboxPage() {
 
   // Boot the dedicated PGlite Web Worker lazily when /sandbox mounts
   useEffect(() => {
+    isMountedRef.current = true;
     const client = new PGliteSandboxClient();
     clientRef.current = client;
-    let cancelled = false;
 
     setEngineStatus('loading');
     setEngineError(null);
@@ -108,12 +109,12 @@ export function SchemaSandboxPage() {
     void client
       .init()
       .then((res) => {
-        if (cancelled) return;
+        if (!isMountedRef.current) return;
         setPostgresVersion(res.postgresVersion);
         setEngineStatus('ready');
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (!isMountedRef.current) return;
         setEngineStatus('error');
         setEngineError(
           err instanceof Error
@@ -123,10 +124,41 @@ export function SchemaSandboxPage() {
       });
 
     return () => {
-      cancelled = true;
+      isMountedRef.current = false;
       client.dispose();
       clientRef.current = null;
     };
+  }, []);
+
+  // Shared recovery helper when a timeout or fatal WASM error restarts the worker
+  const handleWorkerRestart = useCallback(() => {
+    const client = clientRef.current;
+    setSchema(null);
+    setLastApplyMs(null);
+    setSynthResult(null);
+    setIndexMessage(null);
+    setBenchmarkResult(null);
+
+    if (!client) return;
+    setEngineStatus('restarting');
+    setEngineError(null);
+
+    void client
+      .init()
+      .then((info) => {
+        if (!isMountedRef.current) return;
+        setPostgresVersion(info.postgresVersion);
+        setEngineStatus('ready');
+      })
+      .catch((initErr: unknown) => {
+        if (!isMountedRef.current) return;
+        setEngineStatus('error');
+        setEngineError(
+          initErr instanceof Error
+            ? initErr.message
+            : 'Failed to reinitialize local PGlite WASM engine after restart.'
+        );
+      });
   }, []);
 
   const handleLoadPreset = useCallback((preset: SchemaPreset) => {
@@ -192,13 +224,23 @@ export function SchemaSandboxPage() {
       }
       setRowCounts(mergedCounts);
     } catch (err: unknown) {
+      if (err instanceof SandboxWorkerResetError && err.restarted) {
+        handleWorkerRestart();
+      } else {
+        // applySchema wipes existing schemas before executing DDL, so clear stale UI state
+        setSchema(null);
+        setLastApplyMs(null);
+        setSynthResult(null);
+        setIndexMessage(null);
+        setBenchmarkResult(null);
+      }
       setSchemaError(
         err instanceof Error ? err.message : 'Failed to apply DDL schema.'
       );
     } finally {
       setApplyingSchema(false);
     }
-  }, [ddl, sanitizerEnabled, activePresetId]);
+  }, [ddl, sanitizerEnabled, activePresetId, handleWorkerRestart]);
 
   const handleChangeRowCount = useCallback(
     (qualifiedName: string, count: number) => {
@@ -226,14 +268,8 @@ export function SchemaSandboxPage() {
       setSynthResult(res);
       setSchema(res.schema);
     } catch (err: unknown) {
-      if (err instanceof SandboxTimeoutError && err.restarted) {
-        setSchema(null);
-        setSynthResult(null);
-        setEngineStatus('loading');
-        void client.init().then((info) => {
-          setPostgresVersion(info.postgresVersion);
-          setEngineStatus('ready');
-        });
+      if (err instanceof SandboxWorkerResetError && err.restarted) {
+        handleWorkerRestart();
       }
       setSynthError(
         err instanceof Error
@@ -243,7 +279,7 @@ export function SchemaSandboxPage() {
     } finally {
       setSynthesizing(false);
     }
-  }, [schema, rowCounts, distribution, nullRatio]);
+  }, [schema, rowCounts, distribution, nullRatio, handleWorkerRestart]);
 
   const handleRunIndexDdl = useCallback(async () => {
     const client = clientRef.current;
@@ -257,16 +293,19 @@ export function SchemaSandboxPage() {
       const res = await client.execIndexDdl(indexDdl);
       setSchema(res.schema);
       setIndexMessage(
-        `Executed index DDL and ANALYZE in ${res.durationMs.toFixed(1)} ms`
+        `Executed index DDL and VACUUM ANALYZE in ${res.durationMs.toFixed(1)} ms`
       );
     } catch (err: unknown) {
+      if (err instanceof SandboxWorkerResetError && err.restarted) {
+        handleWorkerRestart();
+      }
       setIndexError(
         err instanceof Error ? err.message : 'Failed to execute index DDL.'
       );
     } finally {
       setIndexBusy(false);
     }
-  }, [indexDdl]);
+  }, [indexDdl, handleWorkerRestart]);
 
   const handleDropIndex = useCallback(
     async (schemaName: string, indexName: string) => {
@@ -282,6 +321,9 @@ export function SchemaSandboxPage() {
         setSchema(res.schema);
         setIndexMessage(`Dropped index ${indexName} and refreshed stats`);
       } catch (err: unknown) {
+        if (err instanceof SandboxWorkerResetError && err.restarted) {
+          handleWorkerRestart();
+        }
         setIndexError(
           err instanceof Error ? err.message : `Failed to drop ${indexName}.`
         );
@@ -289,7 +331,7 @@ export function SchemaSandboxPage() {
         setIndexBusy(false);
       }
     },
-    []
+    [handleWorkerRestart]
   );
 
   const handleRunAnalyze = useCallback(async () => {
@@ -303,15 +345,18 @@ export function SchemaSandboxPage() {
     try {
       const res = await client.runAnalyze();
       setSchema(res.schema);
-      setIndexMessage(`ANALYZE completed in ${res.durationMs.toFixed(1)} ms`);
+      setIndexMessage(`VACUUM ANALYZE completed in ${res.durationMs.toFixed(1)} ms`);
     } catch (err: unknown) {
+      if (err instanceof SandboxWorkerResetError && err.restarted) {
+        handleWorkerRestart();
+      }
       setIndexError(
         err instanceof Error ? err.message : 'Failed to run ANALYZE.'
       );
     } finally {
       setIndexBusy(false);
     }
-  }, []);
+  }, [handleWorkerRestart]);
 
   const handleSwapQueries = useCallback(() => {
     setQueryA(queryB);
@@ -337,15 +382,8 @@ export function SchemaSandboxPage() {
       });
       setBenchmarkResult(res);
     } catch (err: unknown) {
-      if (err instanceof SandboxTimeoutError && err.restarted) {
-        setSchema(null);
-        setSynthResult(null);
-        setBenchmarkResult(null);
-        setEngineStatus('loading');
-        void client.init().then((info) => {
-          setPostgresVersion(info.postgresVersion);
-          setEngineStatus('ready');
-        });
+      if (err instanceof SandboxWorkerResetError && err.restarted) {
+        handleWorkerRestart();
       }
       setBenchmarkError(
         err instanceof Error ? err.message : 'Benchmark execution failed.'
@@ -353,7 +391,7 @@ export function SchemaSandboxPage() {
     } finally {
       setBenchmarkRunning(false);
     }
-  }, [mode, queryA, queryB, iterations, plannerSettings]);
+  }, [mode, queryA, queryB, iterations, plannerSettings, handleWorkerRestart]);
 
   const handleResetSandbox = useCallback(async () => {
     const client = clientRef.current;
@@ -385,11 +423,18 @@ export function SchemaSandboxPage() {
     }
   }, []);
 
-  const engineReady = engineStatus === 'ready';
+  const anyBusy =
+    applyingSchema ||
+    synthesizing ||
+    indexBusy ||
+    benchmarkRunning ||
+    engineStatus !== 'ready';
+  const engineReady = !anyBusy;
   const totalLiveRows =
     schema?.tables.reduce((acc, t) => acc + t.rowCount, 0) ?? 0;
   const customIndexCount =
-    schema?.indexes.filter((idx) => !idx.isPrimary).length ?? 0;
+    schema?.indexes.filter((idx) => !idx.isPrimary && !idx.isConstraintBacked)
+      .length ?? 0;
 
   return (
     <div className="mx-auto max-w-[1440px] space-y-5 p-4 md:p-6">

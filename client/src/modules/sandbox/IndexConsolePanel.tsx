@@ -43,7 +43,9 @@ export function IndexConsolePanel({
   const { theme } = useTheme();
   const sqlExtension = useMemo(() => [sql({ dialect: PostgreSQL })], []);
 
-  const customIndexCount = indexes.filter((idx) => !idx.isPrimary).length;
+  const customIndexCount = indexes.filter(
+    (idx) => !idx.isPrimary && !idx.isConstraintBacked
+  ).length;
 
   return (
     <section
@@ -173,6 +175,13 @@ export function IndexConsolePanel({
                           <KeyRound className="h-2.5 w-2.5" />
                           PRIMARY
                         </span>
+                      ) : idx.isConstraintBacked ? (
+                        <span
+                          title={`Backed by table constraint ${idx.constraintName ?? idx.indexName}`}
+                          className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 dark:text-indigo-300"
+                        >
+                          UNIQUE CONSTRAINT
+                        </span>
                       ) : idx.isUnique ? (
                         <span className="rounded bg-indigo-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
                           UNIQUE
@@ -191,7 +200,7 @@ export function IndexConsolePanel({
                     </p>
                   </div>
 
-                  {!idx.isPrimary && (
+                  {!idx.isPrimary && !idx.isConstraintBacked && (
                     <button
                       type="button"
                       onClick={() => onDropIndex(idx.schema, idx.indexName)}

@@ -6,13 +6,19 @@ export interface SanitizeDdlResult {
 }
 
 interface SqlToken {
-  type: 'code' | 'single_quote' | 'double_quote' | 'dollar_quote' | 'line_comment' | 'block_comment';
+  type:
+    | 'code'
+    | 'single_quote'
+    | 'double_quote'
+    | 'dollar_quote'
+    | 'line_comment'
+    | 'block_comment';
   value: string;
 }
 
 /**
  * Tokenize PostgreSQL SQL while preserving comments, quoted identifiers,
- * single-quoted strings, and dollar-quoted blocks verbatim.
+ * single-quoted strings (including E'...' backslash escapes), and dollar-quoted blocks.
  */
 function tokenizeSql(input: string): SqlToken[] {
   const tokens: SqlToken[] = [];
@@ -67,7 +73,36 @@ function tokenizeSql(input: string): SqlToken[] {
       continue;
     }
 
-    // Single-quoted string literal (handles '' escapes)
+    // Escape string literal: E'...' or e'...' (only when not preceded by identifier char)
+    if (
+      (ch === 'e' || ch === 'E') &&
+      next === "'" &&
+      (i === 0 || !/[A-Za-z0-9_$]/.test(input[i - 1]))
+    ) {
+      flushCode();
+      const start = i;
+      i += 2; // skip E'
+      while (i < len) {
+        if (input[i] === '\\' && i + 1 < len) {
+          i += 2; // skip escaped character
+          continue;
+        }
+        if (input[i] === "'") {
+          if (input[i + 1] === "'") {
+            i += 2;
+          } else {
+            i += 1;
+            break;
+          }
+        } else {
+          i += 1;
+        }
+      }
+      tokens.push({ type: 'single_quote', value: input.slice(start, i) });
+      continue;
+    }
+
+    // Standard single-quoted string literal (handles '' escapes)
     if (ch === "'") {
       flushCode();
       const start = i;
@@ -157,7 +192,6 @@ function splitStatements(sql: string): SqlToken[][] {
         current.push({ type: 'code', value: part });
       }
       if (idx < parts.length - 1) {
-        // Semicolon boundary
         current.push({ type: 'code', value: ';' });
         statements.push(current);
         current = [];
@@ -173,9 +207,28 @@ function splitStatements(sql: string): SqlToken[][] {
 }
 
 /**
- * Extract normalized SQL text without comments for statement classification.
+ * Extract normalized SQL structure without comments or string literal contents
+ * so phrases inside string literals (e.g. DEFAULT 'Transfer owner to admin')
+ * never falsely match statement-level rules.
  */
-function extractCodeText(stmt: SqlToken[]): string {
+function extractStructuralCode(stmt: SqlToken[]): string {
+  return stmt
+    .filter((t) => t.type !== 'line_comment' && t.type !== 'block_comment')
+    .map((t) => {
+      if (t.type === 'single_quote' || t.type === 'dollar_quote') {
+        return '__STR__';
+      }
+      if (t.type === 'double_quote') {
+        return '__IDENT__';
+      }
+      return t.value;
+    })
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function extractRawCodeWithoutComments(stmt: SqlToken[]): string {
   return stmt
     .filter((t) => t.type !== 'line_comment' && t.type !== 'block_comment')
     .map((t) => t.value)
@@ -184,16 +237,28 @@ function extractCodeText(stmt: SqlToken[]): string {
     .trim();
 }
 
-function classifyNoiseStatement(normalizedCode: string): string | null {
-  if (!normalizedCode || normalizedCode === ';') {
+function classifyNoiseStatement(
+  structuralCode: string,
+  rawCodeWithoutComments: string
+): string | null {
+  if (!structuralCode || structuralCode === ';') {
     return null;
   }
 
-  // Strip trailing semicolon for pattern matching
-  const body = normalizedCode.replace(/;\s*$/, '').trim();
+  const body = structuralCode.replace(/;\s*$/, '').trim();
+  const rawBody = rawCodeWithoutComments.replace(/;\s*$/, '').trim();
 
-  // SET ...; (pg_dump session GUC settings)
+  // SET ...; (strip pg_dump session GUC directives, but preserve user-authored non-empty SET search_path)
   if (/^SET\s+/i.test(body)) {
+    if (/^SET\s+(?:LOCAL\s+|SESSION\s+)?search_path\s*(?:=|TO)\s*/i.test(rawBody)) {
+      const rhs = rawBody
+        .replace(/^SET\s+(?:LOCAL\s+|SESSION\s+)?search_path\s*(?:=|TO)\s*/i, '')
+        .trim();
+      // Only strip empty search_path (e.g. `SET search_path = '';`)
+      if (rhs !== "''" && rhs !== '""' && rhs.length > 0) {
+        return null;
+      }
+    }
     return 'SET directives';
   }
 
@@ -211,8 +276,9 @@ function classifyNoiseStatement(normalizedCode: string): string | null {
     return 'OWNER TO statements';
   }
 
-  // ALTER ... SET TABLESPACE ...;
+  // CREATE TABLESPACE ...; and ALTER ... SET TABLESPACE ...;
   if (
+    /^CREATE\s+TABLESPACE\b/i.test(body) ||
     /^ALTER\s+(?:TABLE|INDEX|MATERIALIZED\s+VIEW)\b[\s\S]*\bSET\s+TABLESPACE\b/i.test(
       body
     )
@@ -221,22 +287,46 @@ function classifyNoiseStatement(normalizedCode: string): string | null {
   }
 
   // CREATE EXTENSION ...; and COMMENT ON EXTENSION ...;
-  if (/^CREATE\s+EXTENSION\b/i.test(body) || /^COMMENT\s+ON\s+EXTENSION\b/i.test(body)) {
+  if (
+    /^CREATE\s+EXTENSION\b/i.test(body) ||
+    /^COMMENT\s+ON\s+EXTENSION\b/i.test(body)
+  ) {
     return 'CREATE EXTENSION statements';
+  }
+
+  // GRANT ...; / REVOKE ...; / ALTER DEFAULT PRIVILEGES ...; (reference production roles absent in PGlite)
+  if (
+    /^GRANT\b/i.test(body) ||
+    /^REVOKE\b/i.test(body) ||
+    /^ALTER\s+DEFAULT\s+PRIVILEGES\b/i.test(body)
+  ) {
+    return 'Role privilege statements';
+  }
+
+  // CREATE SCHEMA [IF NOT EXISTS] public; (collides with resetSchemas pre-creating public)
+  if (
+    /^CREATE\s+SCHEMA\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:"public"|public)(?:\s+AUTHORIZATION\s+\S+)?$/i.test(
+      rawBody
+    )
+  ) {
+    return 'public schema creation';
   }
 
   return null;
 }
 
 /**
- * Strip inline TABLESPACE clauses (e.g. `USING INDEX TABLESPACE pg_default` or `TABLESPACE pg_default`)
- * from code tokens without touching string literals or comments.
+ * Strip inline TABLESPACE clauses without corrupting columns named `tablespace`
+ * inside CREATE TABLE (...) column definitions.
+ * - At parenDepth > 0: only strips `USING INDEX TABLESPACE <ident>`.
+ * - At parenDepth === 0: strips both `USING INDEX TABLESPACE <ident>` and `TABLESPACE <ident>`.
  */
 function stripInlineTablespace(stmt: SqlToken[]): {
   tokens: SqlToken[];
   stripped: boolean;
 } {
   let stripped = false;
+  let parenDepth = 0;
   const out: SqlToken[] = [];
 
   for (let i = 0; i < stmt.length; i += 1) {
@@ -246,27 +336,62 @@ function stripInlineTablespace(stmt: SqlToken[]): {
       continue;
     }
 
-    // Match `USING INDEX TABLESPACE ident` or `TABLESPACE ident`
-    let value = token.value;
-    const inlineRegex = /\b(?:USING\s+INDEX\s+)?TABLESPACE\s+(?:[A-Za-z_][A-Za-z0-9_$]*)/gi;
-    if (inlineRegex.test(value)) {
-      stripped = true;
-      value = value.replace(inlineRegex, '');
+    // Split code chunk into segments separated by '(' and ')' so we know exact paren depth
+    const segments = token.value.split(/([()])/);
+    const rebuiltSegments: string[] = [];
+
+    for (let s = 0; s < segments.length; s += 1) {
+      let seg = segments[s];
+      if (seg === '(') {
+        parenDepth += 1;
+        rebuiltSegments.push(seg);
+        continue;
+      }
+      if (seg === ')') {
+        parenDepth = Math.max(0, parenDepth - 1);
+        rebuiltSegments.push(seg);
+        continue;
+      }
+
+      if (parenDepth > 0) {
+        const usingIndexRegex = /\bUSING\s+INDEX\s+TABLESPACE\s+(?:[A-Za-z_][A-Za-z0-9_$]*)/gi;
+        if (usingIndexRegex.test(seg)) {
+          stripped = true;
+          seg = seg.replace(usingIndexRegex, '');
+        }
+        if (
+          s === segments.length - 1 &&
+          /\bUSING\s+INDEX\s+TABLESPACE\s*$/i.test(seg) &&
+          i + 1 < stmt.length &&
+          stmt[i + 1].type === 'double_quote'
+        ) {
+          stripped = true;
+          seg = seg.replace(/\bUSING\s+INDEX\s+TABLESPACE\s*$/i, '');
+          i += 1;
+        }
+      } else {
+        const topLevelRegex =
+          /\b(?:USING\s+INDEX\s+)?TABLESPACE\s+(?:[A-Za-z_][A-Za-z0-9_$]*)/gi;
+        if (topLevelRegex.test(seg)) {
+          stripped = true;
+          seg = seg.replace(topLevelRegex, '');
+        }
+        if (
+          s === segments.length - 1 &&
+          /\b(?:USING\s+INDEX\s+)?TABLESPACE\s*$/i.test(seg) &&
+          i + 1 < stmt.length &&
+          stmt[i + 1].type === 'double_quote'
+        ) {
+          stripped = true;
+          seg = seg.replace(/\b(?:USING\s+INDEX\s+)?TABLESPACE\s*$/i, '');
+          i += 1;
+        }
+      }
+
+      rebuiltSegments.push(seg);
     }
 
-    // Also handle `TABLESPACE "quoted_ident"` where the next token is a double_quote
-    const trailingTablespaceRegex = /\b(?:USING\s+INDEX\s+)?TABLESPACE\s*$/i;
-    if (
-      trailingTablespaceRegex.test(value) &&
-      i + 1 < stmt.length &&
-      stmt[i + 1].type === 'double_quote'
-    ) {
-      stripped = true;
-      value = value.replace(trailingTablespaceRegex, '');
-      i += 1; // Skip the quoted tablespace name token
-    }
-
-    out.push({ type: 'code', value });
+    out.push({ type: 'code', value: rebuiltSegments.join('') });
   }
 
   return { tokens: out, stripped };
@@ -336,14 +461,13 @@ export function sanitizeDdl(
   const keptChunks: string[] = [];
 
   for (const stmt of statements) {
-    const normalizedCode = extractCodeText(stmt);
-
-    // Keep comment-only chunks only if needed, otherwise skip blank chunks
-    if (!normalizedCode) {
+    const structuralCode = extractStructuralCode(stmt);
+    if (!structuralCode) {
       continue;
     }
+    const rawCode = extractRawCodeWithoutComments(stmt);
 
-    const noiseCategory = classifyNoiseStatement(normalizedCode);
+    const noiseCategory = classifyNoiseStatement(structuralCode, rawCode);
     if (noiseCategory) {
       removedCount += 1;
       categorySet.add(noiseCategory);

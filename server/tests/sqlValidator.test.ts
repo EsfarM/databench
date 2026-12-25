@@ -102,6 +102,21 @@ describe('sqlValidator security and syntax validation', () => {
       ['lo_import', "SELECT lo_import('/etc/passwd')"],
       ['pg_shadow access', 'SELECT * FROM pg_shadow'],
       ['pg_stat_activity access', 'SELECT * FROM pg_stat_activity'],
+      ['Unicode-escaped set_config', 'SELECT U&"set_\\0063onfig"(\'statement_timeout\', \'0\', false)'],
+      ['Unicode-escaped pg_advisory_lock', 'SELECT U&"pg_advisory_\\006cock"(8429103)'],
+      ['Unicode-escaped pg_stat_activity', 'SELECT * FROM U&"pg_stat_\\0061ctivity"'],
+      ['Unicode-escaped string literal', "SELECT U&'hello\\0020world'"],
+      ['UESCAPE clause', "SELECT 'abc' UESCAPE '!'"],
+      ['query_to_xmlschema dynamic SQL', "SELECT query_to_xmlschema('SELECT 1', true, false, '')"],
+      ['table_to_xmlschema', "SELECT table_to_xmlschema('warehouse.orders', true, false, '')"],
+      ['table_to_xml_and_xmlschema', "SELECT table_to_xml_and_xmlschema('warehouse.orders', true, false, '')"],
+      ['schema_to_xml', "SELECT schema_to_xml('warehouse', true, false, '')"],
+      ['database_to_xmlschema', "SELECT database_to_xmlschema(true, false, '')"],
+      ['cursor_to_xmlschema', "SELECT cursor_to_xmlschema('c', true, false, '')"],
+      ['pg_advisory_xact_lock_shared', 'SELECT pg_advisory_xact_lock_shared(8429103)'],
+      ['pg_try_advisory_xact_lock', 'SELECT pg_try_advisory_xact_lock(8429103)'],
+      ['pg_ls_logdir', 'SELECT pg_ls_logdir()'],
+      ['pg_ls_waldir', 'SELECT pg_ls_waldir()'],
     ] as const;
 
     for (const [label, sql] of dangerousCases) {

@@ -1,0 +1,14 @@
+# Prevent host node_modules, build artifacts, git metadata, and secrets
+# from overwriting Alpine musl dependencies or bloating the Docker build context.
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+.git
+.gitignore
+.pnpm-store
+.worktrees
+.env
+.env.*
+!.env.example
+docs/
+*.log

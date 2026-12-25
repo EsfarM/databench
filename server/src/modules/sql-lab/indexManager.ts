@@ -155,15 +155,25 @@ async function withSerializedIndexLock<T>(
   await prev;
 
   const client = await pool.connect();
+  let destroyClient = false;
   try {
-    await client.query('SELECT pg_advisory_lock($1)', [INDEX_ADVISORY_LOCK_KEY]);
+    await client.query('BEGIN');
+    await client.query("SET LOCAL lock_timeout = '5000ms'");
+    await client.query('SELECT pg_advisory_xact_lock($1)', [
+      INDEX_ADVISORY_LOCK_KEY,
+    ]);
+    const result = await fn(client);
+    await client.query('COMMIT');
+    return result;
+  } catch (err) {
     try {
-      return await fn(client);
-    } finally {
-      await client.query('SELECT pg_advisory_unlock($1)', [INDEX_ADVISORY_LOCK_KEY]);
+      await client.query('ROLLBACK');
+    } catch {
+      destroyClient = true;
     }
+    throw err;
   } finally {
-    client.release();
+    client.release(destroyClient);
     releaseQueue();
   }
 }

@@ -705,16 +705,24 @@ export function SqlLabPage() {
                   className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold ${
                     benchmark.equivalence.matches
                       ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                      : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      : benchmark.equivalence.inconclusive
+                        ? 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                        : 'border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300'
                   }`}
                 >
                   {benchmark.equivalence.matches ? (
                     <CheckCircle2 className="h-4 w-4" />
+                  ) : benchmark.equivalence.inconclusive ? (
+                    <AlertCircle className="h-4 w-4" />
                   ) : (
                     <XCircle className="h-4 w-4" />
                   )}
                   <span>
-                    {benchmark.equivalence.matches ? 'Output Matches' : 'Output Differs'}
+                    {benchmark.equivalence.matches
+                      ? 'Output Matches'
+                      : benchmark.equivalence.inconclusive
+                        ? 'Inconclusive (>5,000 unordered rows)'
+                        : 'Output Differs'}
                   </span>
                   <span className="font-mono text-[11px] font-normal opacity-80">
                     ({benchmark.equivalence.rowCountA.toLocaleString('en-US')} vs{' '}

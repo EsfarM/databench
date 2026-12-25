@@ -51,6 +51,7 @@ const FORBIDDEN_KEYWORDS = new Set([
   'transaction',
   'into',
   'security',
+  'uescape',
 ]);
 
 const FORBIDDEN_FUNCTIONS = new Set([
@@ -60,6 +61,13 @@ const FORBIDDEN_FUNCTIONS = new Set([
   'pg_read_file',
   'pg_read_binary_file',
   'pg_ls_dir',
+  'pg_ls_logdir',
+  'pg_ls_waldir',
+  'pg_ls_tmpdir',
+  'pg_ls_archive_statusdir',
+  'pg_ls_logicalsnapdir',
+  'pg_ls_logicalmapdir',
+  'pg_ls_replslotdir',
   'pg_stat_file',
   'pg_terminate_backend',
   'pg_cancel_backend',
@@ -73,7 +81,10 @@ const FORBIDDEN_FUNCTIONS = new Set([
   'pg_backup_stop',
   'pg_advisory_lock',
   'pg_advisory_xact_lock',
+  'pg_advisory_xact_lock_shared',
   'pg_try_advisory_lock',
+  'pg_try_advisory_xact_lock',
+  'pg_try_advisory_xact_lock_shared',
   'pg_advisory_lock_shared',
   'pg_try_advisory_lock_shared',
   'pg_export_snapshot',
@@ -97,19 +108,45 @@ const FORBIDDEN_FUNCTIONS = new Set([
   'dblink_open',
   'set_config',
   'query_to_xml',
+  'query_to_xmlschema',
   'query_to_xml_and_xmlschema',
   'table_to_xml',
+  'table_to_xmlschema',
+  'table_to_xml_and_xmlschema',
+  'schema_to_xml',
+  'schema_to_xmlschema',
+  'schema_to_xml_and_xmlschema',
+  'database_to_xml',
+  'database_to_xmlschema',
+  'database_to_xml_and_xmlschema',
   'cursor_to_xml',
+  'cursor_to_xmlschema',
 ]);
+
+const FORBIDDEN_FUNCTION_PATTERN =
+  /^(?:pg_advisory_|pg_try_advisory_|pg_ls_|pg_read_|pg_file_|pg_terminate_|pg_cancel_|pg_sleep|pg_backup_|pg_start_backup|pg_stop_backup|pg_switch_|pg_reload_|pg_rotate_|pg_create_restore|pg_export_snapshot|pg_import_|pg_log_backend|lo_|dblink)|_to_xml/i;
 
 const FORBIDDEN_SYSTEM_RELATIONS = new Set([
   'pg_authid',
+  'pg_auth_members',
   'pg_shadow',
+  'pg_roles',
+  'pg_user',
   'pg_hba_file_rules',
   'pg_file_settings',
   'pg_config',
   'pg_stat_activity',
+  'pg_stat_ssl',
+  'pg_stat_gssapi',
+  'pg_stat_replication',
 ]);
+
+function isForbiddenFunctionName(lowerName: string): boolean {
+  return (
+    FORBIDDEN_FUNCTIONS.has(lowerName) ||
+    FORBIDDEN_FUNCTION_PATTERN.test(lowerName)
+  );
+}
 
 interface Token {
   type: 'word' | 'quoted_ident' | 'string' | 'semicolon' | 'symbol';
@@ -176,6 +213,19 @@ function tokenizeSql(sql: string): TokenizeResult | TokenizeError {
       }
       cleanedChunks.push(' ');
       continue;
+    }
+
+    // Reject PostgreSQL Unicode-escaped identifiers and string literals (U&"..." / U&'...')
+    if (
+      (ch === 'u' || ch === 'U') &&
+      next === '&' &&
+      i + 2 < n &&
+      (sql[i + 2] === '"' || sql[i + 2] === "'")
+    ) {
+      return {
+        ok: false,
+        reason: 'Unicode-escaped literals and identifiers are not permitted.',
+      };
     }
 
     // Reject dollar-quoted strings ($$...$$ or $tag$...$tag$)
@@ -386,7 +436,7 @@ export function validateReadOnlySql(rawSql: string): SqlValidationResult {
         };
       }
 
-      if (FORBIDDEN_FUNCTIONS.has(lower)) {
+      if (isForbiddenFunctionName(lower)) {
         return {
           valid: false,
           reason: `Restricted PostgreSQL function "${lower}" is blocked for sandbox safety.`,
@@ -420,7 +470,7 @@ export function validateReadOnlySql(rawSql: string): SqlValidationResult {
       }
     } else if (token.type === 'quoted_ident') {
       const lower = token.value.toLowerCase();
-      if (FORBIDDEN_FUNCTIONS.has(lower)) {
+      if (isForbiddenFunctionName(lower)) {
         return {
           valid: false,
           reason: `Restricted PostgreSQL function "${lower}" is blocked for sandbox safety.`,

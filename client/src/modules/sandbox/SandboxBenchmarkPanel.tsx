@@ -427,18 +427,24 @@ export function SandboxBenchmarkPanel({
                   className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold ${
                     result.equivalence.matches
                       ? 'border-emerald-500/35 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                      : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
+                      : result.equivalence.inconclusive
+                        ? 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                        : 'border-rose-500/35 bg-rose-500/10 text-rose-700 dark:text-rose-300'
                   }`}
                 >
                   {result.equivalence.matches ? (
                     <CheckCircle2 className="h-3.5 w-3.5" />
+                  ) : result.equivalence.inconclusive ? (
+                    <AlertCircle className="h-3.5 w-3.5" />
                   ) : (
                     <XCircle className="h-3.5 w-3.5" />
                   )}
                   <span>
                     {result.equivalence.matches
                       ? 'Output Matches'
-                      : 'Output Differs'}
+                      : result.equivalence.inconclusive
+                        ? 'Inconclusive (>5,000 unordered rows)'
+                        : 'Output Differs'}
                   </span>
                   <span className="font-mono text-[10px] opacity-80">
                     ({result.equivalence.rowCountA} rows, #{result.equivalence.fingerprintA.slice(0, 8)})
@@ -591,7 +597,9 @@ export function SandboxBenchmarkPanel({
               result.equivalence
                 ? result.equivalence.matches
                   ? `Output Matches (${result.equivalence.rowCountA} rows, SHA-256 ${result.equivalence.fingerprintA})`
-                  : `Output Differs (${result.equivalence.reason})`
+                  : result.equivalence.inconclusive
+                    ? `Inconclusive (${result.equivalence.reason})`
+                    : `Output Differs (${result.equivalence.reason})`
                 : undefined
             }
             iterationsNote={`Median of ${result.iterations} local WASM ${result.iterations === 1 ? 'run' : 'runs'}`}

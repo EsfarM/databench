@@ -126,7 +126,7 @@ describe('dataSynthesizer', () => {
     expect(empPlan.postInsertSql).toHaveLength(1);
     expect(empPlan.postInsertSql[0]).toContain('UPDATE "public"."employees" AS t');
     expect(empPlan.postInsertSql[0]).toContain('NULLIF(');
-    expect(empPlan.analyzeSql).toBe('ANALYZE "public"."employees";');
+    expect(empPlan.analyzeSql).toBe('VACUUM ANALYZE "public"."employees";');
   });
 
   it('generates distinct power-law skewed vs uniform SQL expressions and applies NULL ratio', () => {
@@ -226,5 +226,138 @@ describe('dataSynthesizer', () => {
 
     expect(plan.totalTargetRows).toBe(SOFT_ROW_GUARDRAIL + 10_000);
     expect(plan.warnings.some((w) => w.includes('150,000'))).toBe(true);
+  });
+
+  it('samples composite FKs from a single shared parent CTE row index', () => {
+    const parent = makeTable('tenant_users', [
+      makeColumn({ name: 'tenant_id', dataType: 'bigint', udtName: 'int8', formattedType: 'bigint', isPrimaryKey: true }),
+      makeColumn({ name: 'user_id', dataType: 'bigint', udtName: 'int8', formattedType: 'bigint', isPrimaryKey: true }),
+    ]);
+    parent.primaryKeyColumns = ['tenant_id', 'user_id'];
+
+    const child = makeTable(
+      'audit_logs',
+      [
+        makeColumn({ name: 'id', dataType: 'bigint', udtName: 'int8', formattedType: 'bigint', isPrimaryKey: true, defaultValue: "nextval('s'::regclass)" }),
+        makeColumn({ name: 'tenant_id', dataType: 'bigint', udtName: 'int8', formattedType: 'bigint' }),
+        makeColumn({ name: 'user_id', dataType: 'bigint', udtName: 'int8', formattedType: 'bigint' }),
+      ],
+      [
+        { constraintName: 'fk_audit_tu', columnName: 'tenant_id', referencedSchema: 'public', referencedTable: 'tenant_users', referencedColumn: 'tenant_id' },
+        { constraintName: 'fk_audit_tu', columnName: 'user_id', referencedSchema: 'public', referencedTable: 'tenant_users', referencedColumn: 'user_id' },
+      ]
+    );
+
+    const plan = buildSynthesizePlan([child, parent], {
+      rowCounts: { 'public.tenant_users': 100, 'public.audit_logs': 500 },
+      distribution: 'skewed',
+      nullRatio: 0,
+    });
+
+    const childPlan = plan.tablePlans[1];
+    expect(childPlan.insertSql).toContain('array_agg("tenant_id" ORDER BY ctid) AS arr_0');
+    expect(childPlan.insertSql).toContain('array_agg("user_id" ORDER BY ctid) AS arr_1');
+    expect(childPlan.insertSql).toContain('_fk_0.arr_0[g._fk_0_idx]');
+    expect(childPlan.insertSql).toContain('_fk_0.arr_1[g._fk_0_idx]');
+  });
+
+  it('handles composite PK join tables, UNIQUE FKs, and 0-row parent tables safely', () => {
+    const orgs = makeTable('orgs', [
+      makeColumn({ name: 'id', dataType: 'bigint', udtName: 'int8', formattedType: 'bigint', isPrimaryKey: true, defaultValue: "nextval('o'::regclass)" }),
+      makeColumn({ name: 'name' }),
+    ]);
+    const users = makeTable('users', [
+      makeColumn({ name: 'id', dataType: 'bigint', udtName: 'int8', formattedType: 'bigint', isPrimaryKey: true, defaultValue: "nextval('u'::regclass)" }),
+      makeColumn({ name: 'email' }),
+    ]);
+    const memberships = makeTable(
+      'memberships',
+      [
+        makeColumn({ name: 'org_id', dataType: 'bigint', udtName: 'int8', formattedType: 'bigint', isPrimaryKey: true }),
+        makeColumn({ name: 'user_id', dataType: 'bigint', udtName: 'int8', formattedType: 'bigint', isPrimaryKey: true }),
+      ],
+      [
+        { constraintName: 'fk_m_org', columnName: 'org_id', referencedSchema: 'public', referencedTable: 'orgs', referencedColumn: 'id' },
+        { constraintName: 'fk_m_user', columnName: 'user_id', referencedSchema: 'public', referencedTable: 'users', referencedColumn: 'id' },
+      ]
+    );
+    memberships.primaryKeyColumns = ['org_id', 'user_id'];
+
+    const plan = buildSynthesizePlan([memberships, orgs, users], {
+      rowCounts: { 'public.orgs': 10, 'public.users': 20, 'public.memberships': 500 },
+      distribution: 'skewed',
+      nullRatio: 0,
+    });
+
+    const memPlan = plan.tablePlans.find((p) => p.name === 'memberships')!;
+    // Clamped to 10 * 20 = 200 Cartesian pairs with mixed-radix indexing + ON CONFLICT DO NOTHING
+    expect(memPlan.rowCount).toBe(200);
+    expect(memPlan.insertSql).toContain('ON CONFLICT DO NOTHING');
+    expect(memPlan.insertSql).toContain('/ 20');
+
+    // Empty parent forces child with NOT NULL FK to 0 rows cleanly
+    const zeroPlan = buildSynthesizePlan([memberships, orgs, users], {
+      rowCounts: { 'public.orgs': 0, 'public.users': 20, 'public.memberships': 100 },
+      distribution: 'uniform',
+      nullRatio: 0,
+    });
+    const zeroMem = zeroPlan.tablePlans.find((p) => p.name === 'memberships')!;
+    expect(zeroMem.rowCount).toBe(0);
+    expect(zeroMem.insertSql).toBe('');
+    expect(zeroMem.warnings.length).toBeGreaterThan(0);
+  });
+
+  it('handles NUMERIC(p, p), short UNIQUE VARCHAR(n), non-null self-ref UUID FK, typed arrays, and quoted CHECK constraints', () => {
+    const tbl = makeTable(
+      'edge_cases',
+      [
+        makeColumn({ name: 'id', dataType: 'uuid', udtName: 'uuid', formattedType: 'uuid', isPrimaryKey: true }),
+        makeColumn({ name: 'parent_id', dataType: 'uuid', udtName: 'uuid', formattedType: 'uuid', nullable: false }),
+        makeColumn({ name: 'prob', dataType: 'numeric', udtName: 'numeric', formattedType: 'numeric(4,4)', numericPrecision: 4, numericScale: 4 }),
+        makeColumn({ name: 'short_code', dataType: 'character varying', udtName: 'varchar', formattedType: 'character varying(5)', maxLength: 5, isUnique: true }),
+        makeColumn({ name: 'tags_uuid', dataType: 'ARRAY', udtName: '_uuid', formattedType: 'uuid[]' }),
+        makeColumn({ name: 'Status', dataType: 'text', udtName: 'text', formattedType: 'text' }),
+        makeColumn({ name: 'mac', dataType: 'macaddr', udtName: 'macaddr', formattedType: 'macaddr' }),
+        makeColumn({ name: 'dur', dataType: 'interval', udtName: 'interval', formattedType: 'interval' }),
+      ],
+      [
+        { constraintName: 'fk_self_uuid', columnName: 'parent_id', referencedSchema: 'public', referencedTable: 'edge_cases', referencedColumn: 'id' },
+      ],
+      {
+        checkConstraints: [
+          { name: 'chk_status', definition: 'CHECK (("Status" = ANY (ARRAY[\'open\'::text, \'closed\'::text])))' },
+        ],
+      }
+    );
+
+    const byName = (name: string) => tbl.columns.find((c) => c.name === name)!;
+
+    // NUMERIC(4,4) must stay strictly < 1.0 (no `1 +` integer part)
+    const probExpr = buildColumnValueExpression(tbl, byName('prob'), 'uniform', 0, false);
+    expect(probExpr).toContain('0.9999');
+    expect(probExpr).not.toContain('1 +');
+
+    // Short UNIQUE VARCHAR(5) must keep the varying counter digits
+    const shortExpr = buildColumnValueExpression(tbl, byName('short_code'), 'uniform', 0, true);
+    expect(shortExpr).toContain('RIGHT(LPAD(g.i::text, 5');
+
+    // Typed uuid[] array
+    expect(buildColumnValueExpression(tbl, byName('tags_uuid'), 'uniform', 0, false)).toContain('::uuid]');
+
+    // Quoted mixed-case CHECK constraint
+    expect(buildColumnValueExpression(tbl, byName('Status'), 'uniform', 0, false)).toContain("'open', 'closed'");
+
+    // macaddr and interval
+    expect(buildColumnValueExpression(tbl, byName('mac'), 'uniform', 0, false)).toContain('::macaddr');
+    expect(buildColumnValueExpression(tbl, byName('dur'), 'uniform', 0, false)).toContain('::interval');
+
+    // Non-null self-referencing UUID FK must reuse UUID md5 expression, never g.i::uuid
+    const plan = buildSynthesizePlan([tbl], {
+      rowCounts: { 'public.edge_cases': 50 },
+      distribution: 'uniform',
+      nullRatio: 0,
+    });
+    expect(plan.tablePlans[0].insertSql).not.toContain('g.i::uuid');
+    expect(plan.tablePlans[0].insertSql).toContain('::uuid');
   });
 });

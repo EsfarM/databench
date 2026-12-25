@@ -97,4 +97,50 @@ CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
     expect(result.removedCount).toBe(3);
     expect(result.warnings.length).toBe(1);
   });
+
+  it('preserves columns named tablespace and ALTER TABLE defaults mentioning OWNER TO', () => {
+    const ddl = `
+CREATE TABLESPACE fast_ssd LOCATION '/data';
+CREATE TABLE nodes (
+  id INT PRIMARY KEY,
+  tablespace TEXT NOT NULL
+);
+ALTER TABLE nodes ADD COLUMN note TEXT DEFAULT 'Transfer owner to admin';
+`;
+
+    const result = sanitizeDdl(ddl, true);
+
+    expect(result.sanitizedSql).not.toMatch(/CREATE\s+TABLESPACE/i);
+    expect(result.sanitizedSql).toContain('tablespace TEXT NOT NULL');
+    expect(result.sanitizedSql).toContain(
+      "ALTER TABLE nodes ADD COLUMN note TEXT DEFAULT 'Transfer owner to admin';"
+    );
+  });
+
+  it('handles E-escaped string literals, strips GRANT/REVOKE/CREATE SCHEMA public, and preserves non-empty search_path', () => {
+    const ddl = `
+CREATE SCHEMA public;
+CREATE SCHEMA analytics;
+SET search_path TO analytics, public;
+SET search_path = '';
+CREATE TABLE notes (
+  id INT PRIMARY KEY,
+  body TEXT DEFAULT E'can\\'t; SET x = 1' NOT NULL
+);
+GRANT SELECT ON TABLE notes TO readonly_prod;
+REVOKE ALL ON TABLE notes FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES FOR ROLE postgres IN SCHEMA analytics GRANT SELECT ON TABLES TO readonly_prod;
+`;
+
+    const result = sanitizeDdl(ddl, true);
+
+    expect(result.sanitizedSql).not.toMatch(/CREATE\s+SCHEMA\s+public/i);
+    expect(result.sanitizedSql).toContain('CREATE SCHEMA analytics;');
+    expect(result.sanitizedSql).toContain('SET search_path TO analytics, public;');
+    expect(result.sanitizedSql).not.toContain("SET search_path = ''");
+    expect(result.sanitizedSql).toContain("DEFAULT E'can\\'t; SET x = 1'");
+    expect(result.sanitizedSql).not.toMatch(/\bGRANT\b/i);
+    expect(result.sanitizedSql).not.toMatch(/\bREVOKE\b/i);
+    expect(result.sanitizedSql).not.toMatch(/ALTER\s+DEFAULT\s+PRIVILEGES/i);
+  });
 });

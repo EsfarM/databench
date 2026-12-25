@@ -76,6 +76,10 @@ export function createApp(): Express {
         next();
         return;
       }
+      if (req.path.startsWith('/assets/')) {
+        res.status(404).type('text/plain').send('Asset not found');
+        return;
+      }
       res.sendFile(path.join(clientDistPath, 'index.html'));
     });
   }

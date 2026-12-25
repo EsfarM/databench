@@ -15,20 +15,28 @@ interface PendingCall {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
-export class SandboxTimeoutError extends Error {
+export class SandboxWorkerResetError extends Error {
   readonly restarted: boolean;
 
   constructor(message: string, restarted = true) {
     super(message);
-    this.name = 'SandboxTimeoutError';
+    this.name = 'SandboxWorkerResetError';
     this.restarted = restarted;
+  }
+}
+
+export class SandboxTimeoutError extends SandboxWorkerResetError {
+  constructor(message: string, restarted = true) {
+    super(message, restarted);
+    this.name = 'SandboxTimeoutError';
   }
 }
 
 /**
  * Main-thread RPC controller for the dedicated PGlite Web Worker.
- * Supports clean timeout aborts (terminate + restart) and manual sandbox resets
- * so accidental cross-join bombs never freeze the React UI.
+ * Supports clean timeout aborts (terminate + restart), fatal worker crash
+ * recovery, and manual sandbox resets so accidental cross-join bombs or
+ * WASM OOM errors never freeze the React UI or leave a dead worker behind.
  */
 export class PGliteSandboxClient {
   private worker: Worker | null = null;
@@ -54,8 +62,9 @@ export class PGliteSandboxClient {
 
     worker.onerror = (event: ErrorEvent) => {
       const message =
-        event.message || 'PGlite Web Worker encountered a fatal runtime error.';
-      this.rejectAllPending(new Error(message));
+        event.message ||
+        'PGlite Web Worker encountered a fatal runtime error. The local Postgres WASM engine has been restarted.';
+      this.terminateAndRespawn(new SandboxWorkerResetError(message, true));
     };
 
     this.worker = worker;
@@ -90,14 +99,17 @@ export class PGliteSandboxClient {
       if (timeoutMs && timeoutMs > 0) {
         timer = setTimeout(() => {
           this.pending.delete(id);
-          // Terminate hung WASM worker and boot a fresh instance
-          this.terminateAndRespawn();
-          reject(
-            new SandboxTimeoutError(
-              `Operation timed out after ${Math.round(timeoutMs / 1000)}s. The local Postgres WASM worker was safely terminated and restarted. Re-apply your schema to continue.`,
+          const timeoutErr = new SandboxTimeoutError(
+            `Operation timed out after ${Math.round(timeoutMs / 1000)}s. The local Postgres WASM worker was safely terminated and restarted. Re-apply your schema to continue.`,
+            true
+          );
+          this.terminateAndRespawn(
+            new SandboxWorkerResetError(
+              'Sandbox worker was restarted after another operation timed out.',
               true
             )
           );
+          reject(timeoutErr);
         }, timeoutMs);
       }
 
@@ -112,12 +124,14 @@ export class PGliteSandboxClient {
     });
   }
 
-  private terminateAndRespawn(): void {
+  private terminateAndRespawn(reason?: Error): void {
     if (this.worker) {
       this.worker.terminate();
       this.worker = null;
     }
-    this.rejectAllPending(new Error('Sandbox worker was reset.'));
+    this.rejectAllPending(
+      reason ?? new SandboxWorkerResetError('Sandbox worker was reset.', true)
+    );
     this.spawnWorker();
   }
 
@@ -134,7 +148,6 @@ export class PGliteSandboxClient {
   }
 
   async synthesize(plan: SynthesizeExecutionPlan) {
-    // Allow generous time for large WASM bulk inserts (up to 60s)
     return this.call('synthesize', { plan }, 60_000);
   }
 
